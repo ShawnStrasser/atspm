@@ -134,6 +134,7 @@ def _snapshot(app):
 def test_fifteen_minute_runs_equal_the_dataframe_mode_on_every_output_and_the_state(reference, conn_result):
     app, _ = conn_result
     got = app_tables(app)
+    assert (got.pop('device_positions')['Position'] == END).all()
     assert set(got) == set(reference), (sorted(got), sorted(reference))
     for name, frame in reference.items():
         assert len(frame) > 0 or name in ('splits', 'terminations', 'sf_unmatched'), name
@@ -144,6 +145,7 @@ def test_one_run_equals_the_dataframe_mode():
     app = app_database()
     conn_runs(app, [(START, END)])
     got, reference = app_tables(app), dataframe_runs([(START, END)])
+    assert (got.pop('device_positions')['Position'] == END).all()
     assert set(got) == set(reference)
     for name, frame in reference.items():
         _same(got[name], frame, name)
@@ -841,3 +843,103 @@ def test_detector_health_into_the_apps_tables_keeps_its_state_and_history_in_the
     assert len(app2.execute("SELECT * FROM main.detector_health").df()) > 0
     _same(app2.execute("SELECT * FROM main.detector_health").df(), reference['detector_health'], 'detector_health')
     _same(app2.execute("SELECT * FROM main.detector_health_findings").df(), reference['detector_health_findings'], 'detector_health_findings')
+
+
+def test_a_device_with_a_hole_longer_than_max_hours_does_not_stall_and_reaches_end():
+    hole = (RAW.DeviceId == DEVICES[0]) & (RAW.TimeStamp >= START + pd.Timedelta(minutes=30)) & (RAW.TimeStamp < START + pd.Timedelta(hours=2))
+    app = _arrived_app(RAW[~hole])
+    SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), max_hours=0.5, **SETTINGS).run()
+    from src.atspm import positions
+    assert (positions(app).set_index('DeviceId')['Position'] == END).all()
+    clean = _arrived_app(RAW[~hole])
+    conn_runs(clean, windows(30))
+    for name, frame in app_tables(clean).items():
+        _same(app_tables(app)[name], frame, name)
+
+
+# ---- measures and detector_health together, per device
+
+HEALTH_AGGS = [{'name': 'has_data', 'params': {}}, {'name': 'actuations', 'params': {}},
+               {'name': 'detector_health', 'params': {'detectors': 'health_detectors', 'findings': True, 'workers': 1, 'horizon_days': 1}}]
+
+
+def _two_signals():
+    from tests.test_detector_health_bins import MIDNIGHT, _stuck_raw
+    one = _stuck_raw(2)
+    raw = pd.concat([one, one.assign(DeviceId=2, TimeStamp=one['TimeStamp'] + pd.Timedelta(seconds=7))], ignore_index=True)
+    return raw[raw['TimeStamp'] < MIDNIGHT + pd.Timedelta(hours=1)].reset_index(drop=True)
+
+
+def _health_conn(app, end, **kw):
+    SignalDataProcessor(conn=app, end=end, bin_size=15, verbose=0, aggregations=[{**a, 'params': dict(a['params'])} for a in HEALTH_AGGS], **kw).run()
+
+
+def _on_time(tmp_path, raw, until):
+    from tests.test_detector_health_bins import MIDNIGHT, T0
+    app = _health_app(tmp_path, raw)
+    _health_conn(app, MIDNIGHT - pd.Timedelta(hours=2), start=T0)
+    for _, b in windows(15, MIDNIGHT - pd.Timedelta(hours=2), until):
+        _health_conn(app, b)
+    return app
+
+
+def test_measures_and_detector_health_of_a_late_signal_end_equal_to_on_time(tmp_path):
+    from tests.test_detector_health_bins import MIDNIGHT, T0
+    raw = _two_signals()
+    until = MIDNIGHT + pd.Timedelta(hours=1)
+    (tmp_path / 'ref').mkdir()
+    reference = app_tables(_on_time(tmp_path / 'ref', raw, until))
+    lag = pd.Timedelta(minutes=50)
+    app = _health_app(tmp_path, raw.iloc[0:0])
+
+    def add(rows):
+        app.register('arrived', rows)
+        app.execute("INSERT INTO events SELECT * FROM arrived")
+        app.unregister('arrived')
+    have = {1: T0, 2: T0}
+    for i, b in enumerate([MIDNIGHT - pd.Timedelta(hours=2)] + [w[1] for w in windows(15, MIDNIGHT - pd.Timedelta(hours=2), until)]):
+        sent = {1: b, 2: b - lag}
+        add(pd.concat([raw[(raw.DeviceId == d) & (raw.TimeStamp >= have[d]) & (raw.TimeStamp < sent[d])] for d in (1, 2)]))
+        have = {d: max(have[d], sent[d]) for d in (1, 2)}
+        _health_conn(app, b, **({'start': T0} if i == 0 else {}))
+    add(raw[(raw.DeviceId == 2) & (raw.TimeStamp >= have[2])])
+    _health_conn(app, until, max_hours=0.25)
+    got = app_tables(app)
+    for name in ('detector_health', 'detector_health_findings', 'has_data', 'health_ped_history'):
+        _same(got[name], reference[name], name)
+    _same(got['actuations'][got['actuations'].Total > 0], reference['actuations'][reference['actuations'].Total > 0], 'actuations')
+
+
+def test_recalculating_with_detector_health_inside_the_history_and_reaching_the_position(tmp_path):
+    from src.atspm import recalculate
+    from tests.test_detector_health_bins import MIDNIGHT
+    raw = _two_signals()
+    until = MIDNIGHT + pd.Timedelta(hours=1)
+    app = _on_time(tmp_path, raw, until)
+    before = app_tables(app)
+    assert len(before['detector_health'][before['detector_health'].DeviceId == 1]) > 0
+    a, b = MIDNIGHT - pd.Timedelta(hours=6), MIDNIGHT - pd.Timedelta(hours=2)
+    app.execute("DELETE FROM atspm.detector_health WHERE DeviceId = 1 AND TimeStamp >= ? AND TimeStamp < ?", [a, b])
+    app.execute("DELETE FROM atspm.actuations WHERE DeviceId = 1 AND TimeStamp >= ? AND TimeStamp < ?", [a, b])
+    assert recalculate(app, [1], a, b, aggregations=HEALTH_AGGS, bin_size=15, verbose=0) == []
+    app.execute("DELETE FROM atspm.detector_health WHERE DeviceId = 2 AND TimeStamp >= ?", [MIDNIGHT])
+    app.execute("DELETE FROM atspm.health_state WHERE DeviceId = 2 AND EventId = 9404")
+    assert recalculate(app, [2], MIDNIGHT, until, aggregations=HEALTH_AGGS, bin_size=15, verbose=0) == [2]
+    got = app_tables(app)
+    for name in ('detector_health', 'detector_health_findings', 'actuations', 'has_data'):
+        _same(got[name], before[name], name)
+    no_runs = lambda t: t[t.EventId != 9605]
+    _same(no_runs(got['health_state']), no_runs(before['health_state']), 'health_state')
+
+
+def test_recalculating_a_device_not_yet_at_start_carries_it_on():
+    from src.atspm import positions, recalculate
+    app = app_database(decoys=False)
+    conn_runs(app, windows(60)[:1])
+    recalculate(app, [DEVICES[0]], START + pd.Timedelta(hours=2), END, aggregations=_aggregations(), **SETTINGS)
+    assert positions(app).set_index('DeviceId')['Position'][DEVICES[0]] == END
+    clean = app_database(decoys=False)
+    conn_runs(clean, windows(60)[:1])
+    SignalDataProcessor(conn=clean, end=END, devices=DEVICES[:1], aggregations=_aggregations(), **SETTINGS).run()
+    for name, frame in app_tables(clean).items():
+        _same(app_tables(app)[name], frame, name)

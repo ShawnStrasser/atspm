@@ -4,6 +4,7 @@ were added.
 Each device is read with no state from the period's start less a lead-in, which rebuilds what the measures carry across bins
 (lead_in_hours; with detector_health, also its horizon and a day). Only rows in [start, end) are written, in place of the app's rows
 of those devices there, with the state in the same transaction:
+- A device whose position is at or before start: it goes on from its state to end, as a run does.
 - A period that reaches a device's position (end at or after it, or a device with no state): the read goes on to end, the rows from
   start on are replaced and the device's state is rebuilt there, so later runs go on from it.
 - A period inside the history: the read goes lead_out_hours past end, so the period's last bins are whole, and further while an
@@ -20,7 +21,8 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
                 bin_size=15, lead_in_hours=2, lead_out_hours=2, max_hours=24, verbose=1, **settings):
     """Works out [start, end) again for these devices on the app's connection, replacing their rows there in the output tables and,
     where the period reaches a device's position, its state (see the module docstring). The other settings are the run's: the same
-    aggregations, schema and output_schema as the runs that wrote the rows. Returns the devices whose state was rebuilt."""
+    aggregations, schema and output_schema as the runs that wrote the rows. Returns the devices whose state moved (rebuilt, or
+    carried on to end)."""
     start, end = pd.Timestamp(start), pd.Timestamp(end)
     step = pd.Timedelta(minutes=bin_size)
     if end <= start:
@@ -39,8 +41,13 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
                   detector_config=detector_config, bin_size=bin_size, verbose=verbose, **settings)
     pos = {str(d): pd.Timestamp(p) for d, p in positions(conn, schema, bin_size)[['DeviceId', 'Position']].itertuples(index=False)
            if not pd.isna(p)}
-    reaching = [d for d in devices if str(d) not in pos or pos[str(d)] <= end]
-    inside = [d for d in devices if d not in reaching]
+    behind = [d for d in devices if str(d) in pos and pos[str(d)] <= start]
+    reaching = [d for d in devices if d not in behind and (str(d) not in pos or pos[str(d)] <= end)]
+    inside = [d for d in devices if d not in reaching and d not in behind]
+
+    # not yet at start: nothing of the period was written, so the devices simply go on from their state to end
+    if behind:
+        SignalDataProcessor(**common, devices=behind, end=end, max_hours=max_hours).run()
 
     # reaching the position: rebuilt from start less the lead-in on to end, the state with it
     left = list(reaching)
@@ -50,8 +57,9 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
         done, more = _part(part)
         if not done:
             break
-        if more:        # the rest of their way to end goes on from the state just rebuilt
-            SignalDataProcessor(**common, devices=done, end=end, max_hours=max_hours).run()
+        while more:     # the rest of their way to end goes on from the state just rebuilt, still writing only rows from start on
+            more = _part(SignalDataProcessor(**common, devices=done, end=end, max_hours=max_hours,
+                                             _recalc={'start': start, 'end': None, 'state': True, 'fresh': False}))[1]
         left = [d for d in left if d not in done]
         v_print(f"recalculate: devices {done} rebuilt from {start}", verbose)
 
@@ -74,7 +82,7 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
             if not done:
                 break
             left = [d for d in left if d not in done]
-    return reaching
+    return reaching + behind
 
 
 def _part(part, open_from=None, keep_open=None):

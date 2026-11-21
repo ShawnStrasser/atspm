@@ -6,8 +6,8 @@ and the detector config where they are in the app's database, and the state it l
 outputs (to output_schema, by default the state's schema) and replaces the state in its schema, in one transaction: a failed run
 writes nothing. close() detaches what the run attached and closes the cursor, never the app's connection.
 
-Each device goes on from its own position: the end of the last bin its state holds (the bin of its last event in unmatched_events
-or sf_unmatched, else detector_health's last bin). A run reads each device's events from its position up to the last bin its own
+Each device goes on from its own position: where its last read ended (device_positions; for a state from before 3.2, the bin of its
+last event in unmatched_events or sf_unmatched, else detector_health's last bin). A run reads each device's events from its position up to the last bin its own
 events reach (its last event, a second on, floored to the bin), and never at or after end, so a device that reports late goes on
 from where it was at a later run, and one that is silent waits. A device with no state starts at start, or at its first event.
 Devices with nothing new are not touched. With max_hours each device reads at most that much, and run() goes on in further runs.
@@ -34,7 +34,8 @@ FLOAT_TYPES = {'FLOAT', 'DOUBLE', 'REAL', 'FLOAT4', 'FLOAT8'}
 INTERNAL_TABLES = {'raw_data', 'detector_config', 'unmatched_previous', 'sf_unmatched_previous', 'sf_final'}
 # State: the rows of this run's devices are replaced. health_rows is history: added to, and kept while the state lists its run for its
 # signal. health_ped_history: added to, and kept for the ped sudden stop's look-back.
-STATE_TABLES = ('unmatched_events', 'sf_unmatched', 'health_state')
+STATE_TABLES = ('unmatched_events', 'sf_unmatched', 'health_state', 'device_positions')
+POSITIONS_TABLE = 'device_positions'    # each device's position: the end of its last read
 HISTORY_TABLE = 'health_rows'
 PED_HISTORY_TABLE = 'health_ped_history'
 HEALTH_RUN_ID = 9605        # atspm-detector's code for a run a signal's health state lists
@@ -88,9 +89,9 @@ def check_settings(settings):
 
 
 def positions_sql(mode, bin_size=15):
-    """SQL of each device's positions in the state's schema: DeviceId, Position (where the next run reads from: the measures', else
-    detector_health's), Measures_Position (the end of the bin of its last event in unmatched_events or sf_unmatched),
-    Health_Position (the end of detector_health's last bin)."""
+    """SQL of each device's positions in the state's schema: DeviceId, Position (where the next run reads from: the end of its last
+    read, kept in device_positions; for a state from before 3.2, the measures', else detector_health's), Measures_Position (the end
+    of the bin of its last event in unmatched_events or sf_unmatched), Health_Position (the end of detector_health's last bin)."""
     b = f"INTERVAL '{int(bin_size)} minutes'"
     held = []
     if mode._exists('unmatched_events'):
@@ -99,13 +100,15 @@ def positions_sql(mode, bin_size=15):
         held.append(f"SELECT DeviceId, TimeStamp::TIMESTAMP AS t FROM {mode.target('sf_unmatched')}")
     parts = []
     if held:
-        parts.append(f"SELECT DeviceId, time_bucket({b}, max(t)) + {b} AS m, NULL::TIMESTAMP AS h FROM ({' UNION ALL '.join(held)}) GROUP BY 1")
+        parts.append(f"SELECT DeviceId, time_bucket({b}, max(t)) + {b} AS m, NULL::TIMESTAMP AS h, NULL::TIMESTAMP AS r FROM ({' UNION ALL '.join(held)}) GROUP BY 1")
     if mode._exists('health_state'):
-        parts.append(f"""SELECT DeviceId, NULL::TIMESTAMP AS m, max(TimeStamp)::TIMESTAMP AS h FROM {mode.target('health_state')}
+        parts.append(f"""SELECT DeviceId, NULL::TIMESTAMP AS m, max(TimeStamp)::TIMESTAMP AS h, NULL::TIMESTAMP AS r FROM {mode.target('health_state')}
                          WHERE EventId = {HEALTH_BINS_THROUGH} AND DeviceId IS NOT NULL GROUP BY 1""")
+    if mode._exists(POSITIONS_TABLE):
+        parts.append(f"SELECT DeviceId, NULL::TIMESTAMP AS m, NULL::TIMESTAMP AS h, Position::TIMESTAMP AS r FROM {mode.target(POSITIONS_TABLE)}")
     if not parts:
         return "SELECT NULL::BIGINT AS DeviceId, NULL::TIMESTAMP AS Position, NULL::TIMESTAMP AS Measures_Position, NULL::TIMESTAMP AS Health_Position WHERE false"
-    return f"""SELECT DeviceId, coalesce(max(m), max(h)) AS Position, max(m) AS Measures_Position, max(h) AS Health_Position
+    return f"""SELECT DeviceId, coalesce(max(r), max(m), max(h)) AS Position, max(m) AS Measures_Position, max(h) AS Health_Position
                FROM ({' UNION ALL '.join(parts)}) GROUP BY 1"""
 
 
@@ -203,9 +206,11 @@ class ConnMode:
         self.more = False       # a device has more to read than max_hours let this run
         self.dropped = {}       # output table -> rows left out for a NULL in a NOT NULL column
         self.planned = []       # the devices this run reads
-        # recalculate(): {'lo': read from, 'caps': device -> read before, 'start', 'end': the rows written (end None: on to the
-        # end of the read), 'state': True when the read reaches the device's position and its state is rebuilt}. The state is not read.
+        # recalculate(): {'start', 'end': the rows written (end None: on to the end of the read), 'state': True when the read reaches
+        # the device's position and its state is rebuilt, 'fresh': the first part, read from 'lo' up to 'caps' (device -> read before)
+        # with no state and the app's rows in the window deleted; later parts go on from the state it rebuilt}.
         self.recalc = recalc
+        self.fresh = recalc is not None and recalc.get('fresh', True)
         self.cursor.execute(f"ATTACH ':memory:' AS {self.work_db}; USE {self.work_db}")
 
     # ---- the app's tables
@@ -329,7 +334,7 @@ class ConnMode:
         # with no state starts at its first event, however old.
         known = self.cursor.execute(f"SELECT count(*) FROM temp.atspm_positions{asked_p}").fetchall()[0][0]
         floor = start if start is not None else (end - pd.Timedelta(days=SCAN_DAYS) if known else None)
-        if self.recalc is not None:     # every device read from the recalculation's start less its lead-in, with no state
+        if self.fresh:     # every device read from the recalculation's start less its lead-in, with no state
             floor = self.recalc['lo']
             self.cursor.execute(f"UPDATE temp.atspm_positions SET Position = TIMESTAMP '{floor}'")
             self.cursor.execute(f"""INSERT INTO temp.atspm_positions (DeviceId, Position) SELECT DeviceId, TIMESTAMP '{floor}'
@@ -337,7 +342,7 @@ class ConnMode:
         since = '' if floor is None else f" AND {stamp} >= TIMESTAMP '{floor}'"
         self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_seen AS SELECT {dev} AS DeviceId, min({stamp})::TIMESTAMP AS a,
             max({stamp})::TIMESTAMP AS z FROM {ref} WHERE {stamp} IS NOT NULL{since}{asked} GROUP BY 1""")
-        if start is None and floor is not None and self.recalc is None:     # a device seen for the first time starts at its first event, however old
+        if start is None and floor is not None and not self.fresh:     # a device seen for the first time starts at its first event, however old
             self.cursor.execute(f"""UPDATE temp.atspm_seen s SET a = f.a FROM (
                 SELECT {dev} AS DeviceId, min({stamp})::TIMESTAMP AS a FROM {ref}
                 WHERE {dev} IN (SELECT DeviceId FROM temp.atspm_seen WHERE DeviceId NOT IN (SELECT DeviceId FROM temp.atspm_positions)) GROUP BY 1) f
@@ -351,7 +356,7 @@ class ConnMode:
                               least(TIMESTAMP '{end}', time_bucket({b}, s.z + INTERVAL 1 SECOND)) AS hi0
                        FROM temp.atspm_seen s LEFT JOIN temp.atspm_positions p ON p.DeviceId = s.DeviceId)
             SELECT DeviceId AS atspm_dev, lo AS atspm_lo, {hi} AS atspm_hi, {more} AS atspm_more FROM d WHERE lo < hi0""")
-        if self.recalc is not None:     # each device's read stops at its cap
+        if self.fresh:     # each device's read stops at its cap
             caps = pd.DataFrame({'DeviceId': list(self.recalc['caps']), 'Cap': [pd.Timestamp(t) for t in self.recalc['caps'].values()]})
             self.cursor.register('atspm_caps_in', caps)
             self.cursor.execute("""UPDATE temp.atspm_plan p SET atspm_hi = least(p.atspm_hi, c.Cap) FROM atspm_caps_in c
@@ -399,14 +404,14 @@ class ConnMode:
 
     def state(self, table):
         """Last run's state of the devices to run, or '' for a first run."""
-        if not self._exists(table) or self.recalc is not None:
+        if not self._exists(table) or self.fresh:
             return ''
         devices = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})" if self.devices_table else ''
         return TableSource(f"(SELECT * FROM {self.target(table)}{devices})", f'{self.schema}.{table}')
 
     def relation(self, table):
         """A relation on the cursor of the rows of the devices to run in a table of the schema, for atspm-detector; None if there is none."""
-        if not self._exists(table) or self.recalc is not None:
+        if not self._exists(table) or self.fresh:
             return None
         devices = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})" if self.devices_table else ''
         return self.cursor.sql(f"SELECT * FROM {self.target(table)}{devices}")
@@ -508,15 +513,16 @@ class ConnMode:
                 self.cursor.execute(f"DELETE FROM {_quote_identifier(table)} WHERE {t} IS NULL OR NOT ({self._window(t)})")
 
     def recalc_clear_window(self, tables):
-        """recalculate(): the app's rows of its devices in the window are deleted, on the run's transaction."""
+        """recalculate(): the app's rows of its devices in the window are deleted from these output tables, on the run's transaction.
+        A table's time is its TimeStamp, else its StartTime."""
         for table in tables:
-            time = self._recalc_time(table)
-            if time is None or not self._exists(table, self.output_schema):
+            if not self._exists(table, self.output_schema):
                 continue
             theirs = {r[0].lower(): r[0] for r in self.cursor.execute("""SELECT column_name FROM duckdb_columns()
                 WHERE database_name = ? AND schema_name = ? AND table_name = ?""", [self.app_db, self.output_schema, table]).fetchall()}
-            if time.lower() in theirs and 'deviceid' in theirs:
-                t, d = _quote_identifier(theirs[time.lower()]), _quote_identifier(theirs['deviceid'])
+            time = next((theirs[c] for c in ('timestamp', 'starttime') if c in theirs), None)
+            if time is not None and 'deviceid' in theirs:
+                t, d = _quote_identifier(time), _quote_identifier(theirs['deviceid'])
                 self.cursor.execute(f"""DELETE FROM {self._quoted(self.output_schema, table)} WHERE {self._window(t)}
                     AND CAST({d} AS VARCHAR) IN (SELECT CAST(DeviceId AS VARCHAR) FROM {self.devices_table})""")
 

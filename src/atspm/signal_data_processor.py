@@ -1177,7 +1177,7 @@ class SignalDataProcessor:
             self.unmatched_event_settings = settings
             for agg in getattr(self, 'aggregations', []):
                 if agg['name'] == 'detector_health':
-                    agg['params']['state'] = (lambda: mode.relation('health_state')) if recalc is None else ''
+                    agg['params']['state'] = '' if mode.fresh else (lambda: mode.relation('health_state'))
                     agg['params']['history'] = lambda: mode.relation(HISTORY_TABLE)
                     agg['params']['ped_history'] = lambda: mode.relation(PED_HISTORY_TABLE)
                     # each signal's events are read up to the last bin its own events reach: its bins and midnights up to there close
@@ -1202,6 +1202,8 @@ class SignalDataProcessor:
     def _commit(self):
         """Appends the outputs and replaces the state of this run's devices in the schema, in one transaction: all or nothing."""
         mode = self._conn_mode
+        if self._plan is not None:      # each device's position: the end of its read, whatever its last event
+            self.conn.execute("CREATE OR REPLACE TABLE device_positions AS SELECT atspm_dev AS DeviceId, atspm_hi AS Position FROM temp.atspm_plan")
         tables = [t for t in mode.work_tables() if t not in self._not_kept()]
         state = [t for t in tables if t in CONN_STATE_TABLES or t in (HISTORY_TABLE, PED_HISTORY_TABLE)]
         outputs = [t for t in tables if t not in INTERNAL_TABLES and t not in state]
@@ -1214,8 +1216,11 @@ class SignalDataProcessor:
             mode.recalc_keep_window(outputs)
         self.conn.execute("BEGIN TRANSACTION")
         try:
-            if recalc is not None:
-                mode.recalc_clear_window(outputs)
+            if mode.fresh:      # every table the list writes, though this part wrote nothing to some
+                names = {a['name'] for a in self.aggregations} - self._not_kept()
+                if 'detector_health' in names:
+                    names.add('detector_health_findings')
+                mode.recalc_clear_window(sorted(set(outputs) | names))
                 if recalc['state']:
                     mode.drop_device_history([HISTORY_TABLE, PED_HISTORY_TABLE])
             for table in outputs:
