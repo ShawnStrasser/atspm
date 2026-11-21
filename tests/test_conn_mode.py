@@ -677,6 +677,59 @@ def test_max_hours_parts_equal_runs_cut_there():
         _same(b[name], frame, name)
 
 
+def _strict_timeline(app, one_run):
+    """main.timeline of the app's own with EventValue NOT NULL: the rows with none are left out and counted."""
+    app.register('timeline_frame', one_run['timeline'].iloc[0:0])
+    app.execute("CREATE TABLE main.timeline AS SELECT * FROM timeline_frame; ALTER TABLE main.timeline ALTER COLUMN EventValue SET NOT NULL")
+    app.unregister('timeline_frame')
+
+
+def test_max_parts_stops_between_parts_and_run_again_goes_on(one_run):
+    from src.atspm import positions
+    app = app_database(decoys=False)
+    _strict_timeline(app, one_run)
+    p = SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), max_hours=1, output_schema='main', **SETTINGS)
+    assert p.run(max_parts=1) is True and p.more
+    assert (positions(app)['Position'] == START + pd.Timedelta(hours=1)).all()
+    first = dict(p.dropped_rows)
+    assert p.run() is False and not p.more
+    # every part's rows left out are counted, by the run that left them out
+    nulls = one_run['timeline']['EventValue'].isna()
+    assert first['timeline'] + p.dropped_rows['timeline'] == nulls.sum()
+    assert len(app.execute("SELECT * FROM main.timeline").df()) == (~nulls).sum()
+    whole = app_database(decoys=False)
+    _strict_timeline(whole, one_run)
+    q = SignalDataProcessor(conn=whole, start=START, end=END, aggregations=_aggregations(), max_hours=1, output_schema='main', **SETTINGS)
+    assert q.run() is False
+    assert q.dropped_rows == {'timeline': nulls.sum()}
+    for name in ('timeline', 'actuations', 'arrival_on_green', 'split_failures', 'has_data'):
+        _same(app.execute(f"SELECT * FROM main.{name}").df(), whole.execute(f"SELECT * FROM main.{name}").df(), name)
+    with pytest.raises(ValueError, match='max_parts'):
+        SignalDataProcessor(conn=whole, end=END, raw_data='events', aggregations=_aggregations(), **SETTINGS).run(max_parts=0)
+
+
+def test_forget_removes_a_devices_state_and_position_and_a_later_run_starts_it_again():
+    from src.atspm import forget, positions
+    app = _one_run_app()
+    before = app_tables(app)
+    gone = DEVICES[0]
+    removed = forget(app, [gone])
+    assert removed['device_positions'] == 1 and removed['unmatched_events'] > 0
+    assert gone not in set(positions(app)['DeviceId'])
+    after = app_tables(app)
+    for name, frame in before.items():
+        if name in STATE + ('device_positions',):
+            _same(after[name], frame[frame.DeviceId != gone], name)
+        else:
+            _same(after[name], frame, name)
+    assert forget(app, [gone]) == {}
+    # a later run starts it again as new, at its first event, and leaves the others where they were
+    app.execute("DELETE FROM atspm.timeline WHERE DeviceId = ?", [gone])
+    SignalDataProcessor(conn=app, end=END, aggregations=_aggregations(), **SETTINGS).run()
+    assert (positions(app).set_index('DeviceId')['Position'] == END).all()
+    _same(app.execute("SELECT * FROM atspm.timeline WHERE DeviceId = ?", [gone]).df(), before['timeline'][before['timeline'].DeviceId == gone], 'timeline')
+
+
 def test_a_device_with_no_state_starts_at_its_first_event_and_the_others_wait():
     app = _arrived_app(RAW[RAW.DeviceId != DEVICES[2]])
     SignalDataProcessor(conn=app, start=START, end=START + pd.Timedelta(hours=1), aggregations=_aggregations(), **SETTINGS).run()
@@ -806,6 +859,35 @@ def test_recalculating_into_the_apps_own_tables_and_in_parts():
         _same(app.execute(f"SELECT * FROM main.{name}").df(), clean.execute(f"SELECT * FROM main.{name}").df(), name)
 
 
+@pytest.mark.parametrize('period', ['reaching', 'inside', 'all'])
+def test_a_recalculation_in_parts_writes_every_table_once(one_run, period):
+    """Parts of a recalculation reaching the position used to write the later parts' intervals (timeline) a second time."""
+    from src.atspm import recalculate
+    app = _one_run_app()
+    device = DEVICES[0]
+    a, b = {'reaching': (START + pd.Timedelta(hours=1), END), 'inside': (START + pd.Timedelta(minutes=30), END - pd.Timedelta(minutes=30)),
+            'all': (START, END)}[period]
+    result = recalculate(app, [device], a, b, aggregations=_aggregations(), max_hours=0.5, lead_out_hours=0.25, **SETTINGS)
+    assert result.dropped_rows == {}
+    got = app_tables(app)
+    assert set(got) == set(one_run)
+    for name, frame in one_run.items():
+        _same(got[name], frame, name)
+
+
+def test_a_recalculation_in_parts_sums_the_rows_left_out(one_run):
+    from src.atspm import recalculate
+    app = app_database(decoys=False)
+    _strict_timeline(app, one_run)
+    SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), output_schema='main', **SETTINGS).run()
+    device, a = DEVICES[0], START + pd.Timedelta(minutes=30)
+    t = one_run['timeline']
+    nulls = (t.DeviceId == device) & (t.StartTime >= a) & t.EventValue.isna()
+    assert nulls.sum() > 0
+    result = recalculate(app, [device], a, END, aggregations=_aggregations(), output_schema='main', max_hours=0.5, **SETTINGS)
+    assert result == [device] and result.dropped_rows == {'timeline': nulls.sum()}
+
+
 def test_a_failed_recalculation_changes_nothing(monkeypatch):
     from src.atspm import recalculate
     app = _one_run_app()
@@ -931,6 +1013,55 @@ def test_recalculating_with_detector_health_inside_the_history_and_reaching_the_
         _same(got[name], before[name], name)
     no_runs = lambda t: t[t.EventId != 9605]
     _same(no_runs(got['health_state']), no_runs(before['health_state']), 'health_state')
+
+
+def _health_events_app(raw, detectors):
+    app = duckdb.connect()
+    app.register('raw_frame', raw)
+    app.register('detectors_frame', detectors)
+    app.execute("CREATE TABLE events AS SELECT * FROM raw_frame; CREATE TABLE health_detectors AS SELECT * FROM detectors_frame")
+    app.unregister('raw_frame')
+    app.unregister('detectors_frame')
+    return app
+
+
+def test_a_short_recalculation_with_no_events_before_it_is_judged_at_its_end():
+    """Live health writes nothing before a signal's first whole day: an upload under a day gets what a window run gives, judged at
+    its end (bins in the period, the findings of its end), in parts too, and the same again when recalculated again."""
+    from src.atspm import positions, recalculate
+    from tests.test_detector_health_bins import END as H_END, RAW as H_RAW, REAL_DETECTORS, START as H_START, _params, _run
+    health = {'name': 'detector_health', 'params': {'detectors': 'health_detectors', 'findings': True, 'workers': 1}}
+    aggs = lambda: [{'name': 'has_data', 'params': {}}, {**health, 'params': dict(health['params'])}]
+    window = _run(H_RAW, _params(findings=True, workers=1))
+    bins = window['detector_health'][window['detector_health'].TimeStamp >= H_START]
+    findings = window['detector_health_findings']
+    assert len(bins) > 20 and len(findings) > 0
+    app = _health_events_app(H_RAW, REAL_DETECTORS)
+    devices = sorted(H_RAW.DeviceId.unique().tolist())
+    for _ in range(2):
+        assert recalculate(app, devices, H_START, H_END, aggregations=aggs(), bin_size=15, verbose=0, max_hours=1) == devices
+        got = app_tables(app)
+        _same(got['detector_health'], bins, 'detector_health')
+        _same(got['detector_health_findings'], findings, 'detector_health_findings')
+        assert len(got.get('health_state', [])) == 0 and (positions(app)['Position'] == H_END).all()
+
+
+def test_a_short_recalculation_from_midnight_then_live_runs_judge_no_bin_twice():
+    from src.atspm import recalculate
+    from tests.test_detector_health_bins import DETECTORS, KEY, T0, _stuck_raw
+    raw = _stuck_raw(3)
+    app = _health_events_app(raw, DETECTORS)
+    end = T0 + pd.Timedelta(hours=16)
+    aggs = lambda: [{'name': 'has_data', 'params': {}},
+                    {'name': 'detector_health', 'params': {'detectors': 'health_detectors', 'findings': True, 'workers': 1, 'horizon_days': 1}}]
+    recalculate(app, [1], T0, end, aggregations=aggs(), bin_size=15, verbose=0)
+    judged = app.execute("SELECT * FROM atspm.detector_health").df()
+    assert len(judged) > 0
+    for b in (T0 + pd.Timedelta(days=1, hours=1), T0 + pd.Timedelta(days=2, hours=1)):
+        SignalDataProcessor(conn=app, end=b, aggregations=aggs(), bin_size=15, verbose=0).run()
+    rows = app.execute("SELECT * FROM atspm.detector_health").df()
+    assert len(rows) > len(judged) and not rows.duplicated(KEY).any()
+    _same(rows[rows.TimeStamp < end], judged, 'detector_health')
 
 
 def test_recalculating_a_device_not_yet_at_start_carries_it_on():

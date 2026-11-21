@@ -370,6 +370,7 @@ class SignalDataProcessor:
         self.max_hours = None       # conn mode: the most hours of events a device reads in one part of run()
         self._plan = None           # conn mode: (lowest, highest) bound of this run's reads, None when nothing is new
         self.dropped_rows = {}      # conn mode: output table -> rows left out for a NULL in a NOT NULL column of the app's table
+        self.more = False           # conn mode: a device has more to read up to end than the parts run so far (run() again to go on)
         self._conn_mode = None # conn mode: the app's connection, see conn_mode.py
         self.raw_data = None
         self.detector_config = None
@@ -1196,7 +1197,14 @@ class SignalDataProcessor:
                                                               actuations['params'].get('known_detectors_max_days_old', 2))
             self.unmatched_event_settings = settings
             for agg in getattr(self, 'aggregations', []):
-                if agg['name'] == 'detector_health':
+                if agg['name'] == 'detector_health' and recalc is not None and recalc.get('judge'):
+                    # recalculate(): a period live health has not judged, judged as one window with no state, at its end
+                    agg['params'].update(state=None, history=None, ped_history=None, complete_through=None)
+                    detectors = agg['params'].get('detectors')
+                    named = mode._named(detectors) if isinstance(detectors, str) else None
+                    if named is not None:
+                        agg['params']['detectors'] = self.conn.sql(f"SELECT * FROM {named.ref}")
+                elif agg['name'] == 'detector_health':
                     agg['params']['state'] = '' if mode.fresh else (lambda: mode.relation('health_state'))
                     agg['params']['history'] = lambda: mode.relation(HISTORY_TABLE)
                     agg['params']['ped_history'] = lambda: mode.relation(PED_HISTORY_TABLE)
@@ -1244,6 +1252,8 @@ class SignalDataProcessor:
                 mode.recalc_clear_window(sorted(set(outputs) | names))
             if recalc is not None and recalc.get('drop_history'):
                 mode.drop_device_history([HISTORY_TABLE, PED_HISTORY_TABLE])
+            if recalc is not None and recalc.get('judge'):     # judged with no state: the next runs start its health again
+                mode.drop_device_history(['health_state', HISTORY_TABLE, PED_HISTORY_TABLE])
             for table in outputs:
                 mode.append(table)
             self._write_state(tables)
@@ -1301,16 +1311,26 @@ class SignalDataProcessor:
         self.conn = None
         self._closed = True
 
-    def run(self):
+    def run(self, max_parts=None):
         """Runs the complete data processing pipeline. With conn and max_hours, runs again while a device has more to read up to end,
-        each part committed on its own."""
-        part = self
+        each part committed on its own; max_parts stops after that many parts, so an app can do other work between them. With conn,
+        returns whether more remains (also in self.more: run() again to go on), and dropped_rows sums every part's."""
+        if max_parts is not None and (not isinstance(max_parts, int) or isinstance(max_parts, bool) or max_parts < 1):
+            self.close()
+            raise ValueError(f"max_parts must be a whole number of parts, 1 or more, not {max_parts!r}")
+        part, parts, dropped = self, 0, {}
+        if self._closed and self._conn_mode is not None:        # run() again after max_parts: the next part goes on from the state the last one committed
+            part = SignalDataProcessor(**self._settings)
         while True:
             more = part._run_once()
             if part.to_sql:
                 return more
-            if not more:
-                return
+            parts += 1
+            for table, n in part.dropped_rows.items():
+                dropped[table] = dropped.get(table, 0) + n
+            self.dropped_rows, self.more = dropped, bool(more)
+            if not more or (max_parts is not None and parts >= max_parts):
+                return self.more if self._conn_mode is not None else None
             part = SignalDataProcessor(**self._settings)
 
     def _run_once(self):

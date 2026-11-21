@@ -231,7 +231,9 @@ def load_data(conn,
                                  f"WHERE atspm_dev = {device} AND {stamp} >= atspm_lo AND {stamp} < atspm_hi)")
 
         # raw_data sits for the whole run, the biggest table by far. Its own compressed in-memory database holds it in
-        # about a sixth of the memory (compression happens at the checkpoint), and it reads about as fast.
+        # about a sixth of the memory (compression happens at the checkpoint), and it reads about as fast. With conn too: every
+        # aggregation reads raw_data, timeline in dozens of places, and a view over the app's table that deduplicates and filters
+        # each device's span on every read took 7 to 9 times as long and 2.3 to 2.6 times the peak memory (80 signals, 3 h parts).
         load_sql = f"""
         ATTACH ':memory:' AS {raw_store} (COMPRESS);
         CREATE TABLE {raw_store}.raw_data AS

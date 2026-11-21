@@ -183,6 +183,37 @@ def move_state(conn, schema='atspm', *, unmatched_events=None, sf_unmatched=None
         cursor.close()
 
 
+def forget(conn, devices, schema='atspm', verbose=1):
+    """Removes devices' state and position from the schema conn mode keeps them in (a signal deleted), in one transaction: a later
+    run starts them again as new. Their outputs stay where they are. Returns the rows removed per table."""
+    if not isinstance(schema, str) or not SCHEMA_NAME.fullmatch(schema) or schema.lower() in RESERVED_SCHEMAS:
+        raise ValueError(f"schema must be a plain name of a schema of its own, not {schema!r}")
+    devices = [str(d) for d in dict.fromkeys(devices)]
+    mode = ConnMode.__new__(ConnMode)
+    mode.cursor, mode.schema = conn.cursor(), schema
+    mode.app_db = mode.cursor.execute("SELECT current_database()").fetchall()[0][0]
+    cursor, removed = mode.cursor, {}
+    try:
+        tables = [t for t in STATE_TABLES + (HISTORY_TABLE, PED_HISTORY_TABLE) if mode._exists(t)]
+        if not devices or not tables:
+            return removed
+        cursor.execute("BEGIN TRANSACTION")
+        try:
+            for table in tables:
+                n = cursor.execute(f"DELETE FROM {mode.target(table)} WHERE CAST(DeviceId AS VARCHAR) IN (SELECT unnest(?::VARCHAR[]))",
+                                   [devices]).fetchall()[0][0]
+                if n:
+                    removed[table] = n
+            cursor.execute("COMMIT")
+        except Exception:
+            cursor.execute("ROLLBACK")
+            raise
+        v_print(f"{schema}: state of devices {devices} removed ({sum(removed.values())} rows)", verbose, 2)
+        return removed
+    finally:
+        cursor.close()
+
+
 def check_no_conn_settings(settings):
     given = [name for name in CONN_SETTINGS if settings.get(name) is not None]
     if given:
@@ -368,7 +399,7 @@ class ConnMode:
             caps = pd.DataFrame({'DeviceId': list(self.recalc['caps']), 'Cap': [pd.Timestamp(t) for t in self.recalc['caps'].values()]})
             self.cursor.register('atspm_caps_in', caps)
             self.cursor.execute("""UPDATE temp.atspm_plan p SET atspm_hi = least(p.atspm_hi, c.Cap) FROM atspm_caps_in c
-                                    WHERE CAST(c.DeviceId AS VARCHAR) = CAST(p.atspm_dev AS VARCHAR)""")
+                                    WHERE c.DeviceId = p.atspm_dev""")
             self.cursor.unregister('atspm_caps_in')
             self.cursor.execute("DELETE FROM temp.atspm_plan WHERE atspm_hi <= atspm_lo")
         # One part reads the devices whose reads end at the same bin, the earliest first: every device of a part has its events up to
@@ -533,9 +564,9 @@ class ConnMode:
     def recalc_clear_window(self, tables):
         """recalculate(): the app's rows of its devices that this part replaces are deleted from these output tables, on the run's
         transaction. recalc['clear'] = (from, to): the rows of a table with a TimeStamp (or a StartTime and no EndTime) in that span
-        (to None: on), within the recalculation's window. A table of intervals (an EndTime: timeline) loses, with recalc['keys'],
-        the rows this part writes again by everything but their end (a part of a chain), else those in the span that end by the
-        device's read: an interval that ends past the read keeps its row, as the read cannot know its end."""
+        (to None: on), within the recalculation's window. A table of intervals (an EndTime: timeline) loses its rows in the window
+        that end inside this part's read (see below); an interval that ends past the last read keeps its row, as the read cannot
+        know its end."""
         lo, hi = self.recalc['clear']
         for table in tables:
             if not self._exists(table, self.output_schema):
@@ -547,25 +578,23 @@ class ConnMode:
                 continue
             target = self._quoted(self.output_schema, table)
             t, d = _quote_identifier(time), _quote_identifier(theirs['deviceid'][0])
-            mine = f"CAST({d} AS VARCHAR) IN (SELECT CAST(DeviceId AS VARCHAR) FROM {self.devices_table})"
-            if 'endtime' in theirs and self.recalc.get('keys'):
-                if not self._table_exists_here(table):
-                    continue
-                ours = {r[0].lower() for r in self.cursor.execute(f"DESCRIBE {_quote_identifier(table)}").fetchall()}
-                keys = [c for c in theirs if c in ours and c not in ('endtime', 'duration', 'isvalid')]
-                same = ' AND '.join(f"CAST(w.{_quote_identifier(theirs[c][0])} AS {theirs[c][1]}) IS NOT DISTINCT FROM "
-                                    f"{_quote_identifier(table)}.{_quote_identifier(theirs[c][0])}" for c in keys)
-                self.cursor.execute(f"""DELETE FROM {target} WHERE {self._window(t)} AND {mine}
-                    AND EXISTS (SELECT 1 FROM {_quote_identifier(table)} w WHERE {same})""")
+            mine = f"{d} IN (SELECT DeviceId FROM {self.devices_table})"
+            if 'endtime' in theirs:
+                # Intervals by their end: each part takes the rows that end inside its read (after the device's atspm_lo, the end
+                # of the part before; the first part, all) and keeps those ending past it, which a later part writes again or, past
+                # the last read, the read cannot know. A part's own rows end by its read, so no later part deletes them.
+                # 'open_after': a read that goes on to the state (reaching the position) deletes every row up to there at once,
+                # so the app's rows match the state it commits at each part.
+                e = _quote_identifier(theirs['endtime'][0])
+                plan = f"(SELECT p.{{}} FROM temp.atspm_plan p WHERE p.atspm_dev = {d})"
+                upto = (f"TIMESTAMP '{self.recalc['open_after']}'" if self.recalc.get('open_after') is not None
+                        else plan.format('atspm_hi'))
+                after = '' if self.fresh else f" AND coalesce({e} > {plan.format('atspm_lo')}, false)"
+                self.cursor.execute(f"""DELETE FROM {target} WHERE {self._window(t)} AND {mine}{after}
+                    AND NOT coalesce({e} > {upto}, false)""")
                 continue
             span = f"{t} >= TIMESTAMP '{lo}'" + ('' if hi is None else f" AND {t} < TIMESTAMP '{hi}'")
-            still = '' if 'endtime' not in theirs else f"""AND NOT coalesce({_quote_identifier(theirs['endtime'][0])} > (SELECT p.atspm_hi
-                FROM temp.atspm_plan p WHERE CAST(p.atspm_dev AS VARCHAR) = CAST({d} AS VARCHAR)), false)"""
-            self.cursor.execute(f"DELETE FROM {target} WHERE {self._window(t)} AND {span} AND {mine} {still}")
-
-    def _table_exists_here(self, table):
-        return self.cursor.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND table_name = ?",
-                                   [table]).fetchall()[0][0] > 0
+            self.cursor.execute(f"DELETE FROM {target} WHERE {self._window(t)} AND {span} AND {mine}")
 
     def drop_device_history(self, tables):
         """recalculate() rebuilding a state: the devices' old detector_health history goes, on the run's transaction."""
