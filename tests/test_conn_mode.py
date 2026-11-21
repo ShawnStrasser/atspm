@@ -664,8 +664,6 @@ def test_a_device_reporting_late_goes_on_from_its_own_position_and_ends_equal_to
     SignalDataProcessor(conn=app, end=END, aggregations=_aggregations(), max_hours=0.25, **SETTINGS).run()
     got = app_tables(app)
     for name, frame in reference.items():
-        if name == 'actuations':    # fill_in_missing fills the detectors the run has seen, so its zeros follow the cuts
-            got[name], frame = got[name][got[name].Total > 0], frame[frame.Total > 0]
         _same(got[name], frame, name)
 
 
@@ -802,9 +800,10 @@ def test_recalculating_into_the_apps_own_tables_and_in_parts():
     device, a, b = DEVICES[2], START + pd.Timedelta(minutes=30), START + pd.Timedelta(hours=2, minutes=30)
     _spoil(app, device, a, b, schema='main')
     recalculate(app, [device], a, b, aggregations=_aggregations(), output_schema='main', max_hours=0.5, **SETTINGS)
+    # the chain's own state is gone
+    assert app.execute("SELECT count(*) FROM duckdb_schemas() WHERE schema_name LIKE 'atspm_recalc_%'").fetchall() == [(0,)]
     for name in ('actuations', 'arrival_on_green', 'timeline', 'split_failures', 'has_data', 'ped'):
-        q = f"SELECT * FROM main.{name}" + (" WHERE Total > 0" if name == 'actuations' else '')   # fill_in_missing's zeros follow the cuts
-        _same(app.execute(q).df(), clean.execute(q).df(), name)
+        _same(app.execute(f"SELECT * FROM main.{name}").df(), clean.execute(f"SELECT * FROM main.{name}").df(), name)
 
 
 def test_a_failed_recalculation_changes_nothing(monkeypatch):
@@ -856,8 +855,7 @@ def test_a_device_with_a_hole_longer_than_max_hours_does_not_stall_and_reaches_e
     clean = _arrived_app(RAW[~hole])
     conn_runs(clean, windows(30))
     for name, frame in app_tables(clean).items():
-        if name != 'coordination_agg':     # across a device's gap it follows where the reads are cut, as the cuts here differ
-            _same(app_tables(app)[name], frame, name)
+        _same(app_tables(app)[name], frame, name)
 
 
 # ---- measures and detector_health together, per device
@@ -910,7 +908,7 @@ def test_measures_and_detector_health_of_a_late_signal_end_equal_to_on_time(tmp_
     got = app_tables(app)
     for name in ('detector_health', 'detector_health_findings', 'has_data', 'health_ped_history'):
         _same(got[name], reference[name], name)
-    _same(got['actuations'][got['actuations'].Total > 0], reference['actuations'][reference['actuations'].Total > 0], 'actuations')
+    _same(got['actuations'], reference['actuations'], 'actuations')
 
 
 def test_recalculating_with_detector_health_inside_the_history_and_reaching_the_position(tmp_path):
@@ -968,3 +966,28 @@ def test_buffered_history_of_a_signal_offline_ten_days_is_read_when_it_arrives()
     for name in ('arrival_on_green', 'timeline', 'split_failures', 'has_data', 'ped', 'approach_delay'):
         q = f"SELECT * FROM atspm.{name} WHERE DeviceId <> ?"
         _same(app.execute(q, [DEVICES[0]]).df(), clean.execute(q, [DEVICES[0]]).df(), name)
+
+
+
+# ---- every measure the same wherever runs are cut
+
+CUT_MEASURES = ('actuations', 'phase_wait', 'timeline', 'coordination_agg')
+
+
+def _with_gap():
+    gap = (RAW.DeviceId == DEVICES[0]) & (RAW.TimeStamp >= START + pd.Timedelta(minutes=30)) & (RAW.TimeStamp < START + pd.Timedelta(hours=2))
+    return RAW[~gap]
+
+
+@pytest.mark.parametrize('cuts', [15, 45, 'uneven'])
+@pytest.mark.parametrize('gap', [False, True])
+def test_measures_once_cut_dependent_equal_one_run_however_cut(cuts, gap):
+    """actuations' fill_in_missing zeros, phase_wait, timeline and coordination_agg used to follow where runs were cut."""
+    raw = _with_gap() if gap else RAW
+    edges = ([START, START + pd.Timedelta(minutes=15), START + pd.Timedelta(minutes=75), START + pd.Timedelta(minutes=90), END]
+             if cuts == 'uneven' else None)
+    split = dataframe_runs(list(zip(edges[:-1], edges[1:])) if edges else windows(cuts), raw=raw)
+    one = dataframe_runs([(START, END)], raw=raw)
+    for name in CUT_MEASURES:
+        assert len(one[name]) > 0, name
+        _same(split[name], one[name], name)

@@ -316,8 +316,8 @@ class ConnMode:
         else:
             self.cursor.register('atspm_raw_frame', raw)
             ref, columns = 'atspm_raw_frame', _get_columns_from_dataframe_like(raw)
-        found = _resolve_canonical_columns(columns, 'raw_data')
-        return ref, _quote_identifier(found['DeviceId']), _quote_identifier(found['TimeStamp'])
+        self.raw_found = _resolve_canonical_columns(columns, 'raw_data')
+        return ref, _quote_identifier(self.raw_found['DeviceId']), _quote_identifier(self.raw_found['TimeStamp'])
 
     def make_plan(self, raw, start, end, bin_size, max_hours=None, new_days=14):
         """temp.atspm_plan (atspm_dev, atspm_lo, atspm_hi, atspm_more): each device's events to read, atspm_lo <= TimeStamp < atspm_hi,
@@ -424,6 +424,16 @@ class ConnMode:
         devices = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})" if self.devices_table else ''
         return self.cursor.sql(f"SELECT * FROM {self.target(table)}{devices}")
 
+    def known_detectors(self, raw, before, days):
+        """recalculate(): a state holding only each detector's last actuation (956) in the days before its read, for actuations'
+        fill_in_missing, as the runs that wrote the rows had it."""
+        ref, dev, stamp = self._raw_columns(raw)
+        event, parameter = _quote_identifier(self.raw_found['EventId']), _quote_identifier(self.raw_found['Parameter'])
+        lo = pd.Timestamp(before) - pd.Timedelta(days=days)
+        return TableSource(f"""(SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, 956::SMALLINT AS EventId, {parameter}::SMALLINT AS Parameter,
+            TRUE AS IsValid FROM {ref} WHERE {event} = 82 AND {stamp} >= TIMESTAMP '{lo}' AND {stamp} < TIMESTAMP '{pd.Timestamp(before)}'
+            AND {dev} IN (SELECT DeviceId FROM {self.devices_table}) GROUP BY {dev}, {parameter})""", 'known detectors')
+
     def health_through(self):
         """Each device's events are all in up to the end of its read (atspm_hi), for detector_health's complete_through."""
         return self.cursor.sql("SELECT atspm_dev AS DeviceId, atspm_hi AS Through FROM temp.atspm_plan")
@@ -521,21 +531,41 @@ class ConnMode:
                 self.cursor.execute(f"DELETE FROM {_quote_identifier(table)} WHERE {t} IS NULL OR NOT ({self._window(t)})")
 
     def recalc_clear_window(self, tables):
-        """recalculate(): the app's rows of its devices in the window are deleted from these output tables, on the run's transaction.
-        A table's time is its TimeStamp, else its StartTime."""
+        """recalculate(): the app's rows of its devices that this part replaces are deleted from these output tables, on the run's
+        transaction. recalc['clear'] = (from, to): the rows of a table with a TimeStamp (or a StartTime and no EndTime) in that span
+        (to None: on), within the recalculation's window. A table of intervals (an EndTime: timeline) loses, with recalc['keys'],
+        the rows this part writes again by everything but their end (a part of a chain), else those in the span that end by the
+        device's read: an interval that ends past the read keeps its row, as the read cannot know its end."""
+        lo, hi = self.recalc['clear']
         for table in tables:
             if not self._exists(table, self.output_schema):
                 continue
-            theirs = {r[0].lower(): r[0] for r in self.cursor.execute("""SELECT column_name FROM duckdb_columns()
+            theirs = {r[0].lower(): (r[0], r[1]) for r in self.cursor.execute("""SELECT column_name, data_type FROM duckdb_columns()
                 WHERE database_name = ? AND schema_name = ? AND table_name = ?""", [self.app_db, self.output_schema, table]).fetchall()}
-            time = next((theirs[c] for c in ('timestamp', 'starttime') if c in theirs), None)
-            if time is not None and 'deviceid' in theirs:
-                t, d = _quote_identifier(time), _quote_identifier(theirs['deviceid'])
-                # an interval that ends past the device's read stays: the read cannot know its end, so it writes no row for it
-                still = '' if 'endtime' not in theirs else f"""AND NOT coalesce({_quote_identifier(theirs['endtime'])} > (SELECT p.atspm_hi
-                    FROM temp.atspm_plan p WHERE CAST(p.atspm_dev AS VARCHAR) = CAST({d} AS VARCHAR)), false)"""
-                self.cursor.execute(f"""DELETE FROM {self._quoted(self.output_schema, table)} WHERE {self._window(t)}
-                    AND CAST({d} AS VARCHAR) IN (SELECT CAST(DeviceId AS VARCHAR) FROM {self.devices_table}) {still}""")
+            time = next((theirs[c][0] for c in ('timestamp', 'starttime') if c in theirs), None)
+            if time is None or 'deviceid' not in theirs:
+                continue
+            target = self._quoted(self.output_schema, table)
+            t, d = _quote_identifier(time), _quote_identifier(theirs['deviceid'][0])
+            mine = f"CAST({d} AS VARCHAR) IN (SELECT CAST(DeviceId AS VARCHAR) FROM {self.devices_table})"
+            if 'endtime' in theirs and self.recalc.get('keys'):
+                if not self._table_exists_here(table):
+                    continue
+                ours = {r[0].lower() for r in self.cursor.execute(f"DESCRIBE {_quote_identifier(table)}").fetchall()}
+                keys = [c for c in theirs if c in ours and c not in ('endtime', 'duration', 'isvalid')]
+                same = ' AND '.join(f"CAST(w.{_quote_identifier(theirs[c][0])} AS {theirs[c][1]}) IS NOT DISTINCT FROM "
+                                    f"{_quote_identifier(table)}.{_quote_identifier(theirs[c][0])}" for c in keys)
+                self.cursor.execute(f"""DELETE FROM {target} WHERE {self._window(t)} AND {mine}
+                    AND EXISTS (SELECT 1 FROM {_quote_identifier(table)} w WHERE {same})""")
+                continue
+            span = f"{t} >= TIMESTAMP '{lo}'" + ('' if hi is None else f" AND {t} < TIMESTAMP '{hi}'")
+            still = '' if 'endtime' not in theirs else f"""AND NOT coalesce({_quote_identifier(theirs['endtime'][0])} > (SELECT p.atspm_hi
+                FROM temp.atspm_plan p WHERE CAST(p.atspm_dev AS VARCHAR) = CAST({d} AS VARCHAR)), false)"""
+            self.cursor.execute(f"DELETE FROM {target} WHERE {self._window(t)} AND {span} AND {mine} {still}")
+
+    def _table_exists_here(self, table):
+        return self.cursor.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND table_name = ?",
+                                   [table]).fetchall()[0][0] > 0
 
     def drop_device_history(self, tables):
         """recalculate() rebuilding a state: the devices' old detector_health history goes, on the run's transaction."""

@@ -116,8 +116,8 @@ params = {
         {
             'name': 'actuations', 
             'params': {
-                'fill_in_missing': True,    # Zero-fill silent detectors in bins where the device has data
-                'known_detectors_max_days_old': 2  # With a main unmatched file, how long a silent detector keeps its zero rows
+                'fill_in_missing': True,    # Zero-fill a silent detector in bins where the device has data, from the bin after its first actuation
+                'known_detectors_max_days_old': 2  # ... to this many days after its last
             }
         },
         {
@@ -280,10 +280,10 @@ All of the following tables include a `TimeStamp` column aligned to the start of
 - **Terminations** (`terminations`): Counts of GapOut, MaxOut, and ForceOff terminations by phase.
 - **Splits** (`splits`): MAXTIME-specific split events (cycle length/split services) aggregated by interval.
 - **Coordination** (`coordination`): Raw events for Pattern, Cycle Length, Actual Cycle Length (MAXTIME), and Actual Offset (MAXTIME). Includes both `Raw_TimeStamp` and binned `TimeStamp`.
-- **Coordination Aggregate** (`coordination_agg`): Binned coordination state per interval. Provides the active Pattern, Cycle Length, Actual Cycle Length (MAXTIME), and Actual Offset (MAXTIME) for every bin using fill-forward logic.
+- **Coordination Aggregate** (`coordination_agg`): Binned coordination state per interval. Provides the active Pattern, Cycle Length, Actual Cycle Length (MAXTIME), and Actual Offset (MAXTIME) for every bin `has_data` finishes with a Score of 0.5 or more, using fill-forward logic. A bin is written by the run that finishes it, so the rows are the same wherever runs are cut.
 - **Pedestrian** (`ped`): Pedestrian services, push-button presses, unique presses and estimated pedestrian volumes, all in one row per phase and interval. `return_volumes=False` (default True) leaves out `Estimated_Volumes` and the rows of quiet bins. A press is a unique actuation if it comes more than `seconds_between_actuations` (default 15) after the previous press on that input, or if no earlier press is known. See [Pedestrian counts and volumes](#pedestrian-counts-and-volumes).
 - **Ped Delay** (`ped_delay`): Average pedestrian delay and sample counts per phase and interval, derived from `timeline`.
-- **Phase Wait** (`phase_wait`): Average wait time for a phase to turn green after a call, with filtering for preempts and skipped phases (wait > 1.5x cycle length). A wait is left out when the device logged no call on any phase during it or in the 15 minutes before it ended, since the call state is then unknown. A data gap (the device logging nothing) drops every call, since the event ending a call may have been lost in it. For MAXTIME controllers, set `controller_type='maxtime'` globally to use the more accurate ActualCycleLength.
+- **Phase Wait** (`phase_wait`): Average wait time for a phase to turn green after a call, with filtering for preempts and skipped phases (wait > 1.5x cycle length). A wait is left out when the device logged no call on any phase during it or in the 15 minutes before it ended, since the call state is then unknown. A data gap (the device logging nothing) drops every call, since the event ending a call may have been lost in it. A wait is also left out when an invalid green, yellow or red interval of its device overlaps it and ended by its end. Only what is known when a wait ends counts, so the rows are the same wherever runs are cut. For MAXTIME controllers, set `controller_type='maxtime'` globally to use the more accurate ActualCycleLength.
 - **Detector Health** (`detector_health`): How much of each `bin_size` interval each vehicle detector and ped button was failing, and with what problem, from `atspm-detector`. See [Detector health](#detector-health).
 
 ### Arrival on Green

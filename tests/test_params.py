@@ -220,6 +220,7 @@ def test_a_signal_silent_for_a_run_keeps_its_pattern(tmp_path, quiet):
     coordination_run(path, events([(10, 'A', 131, 3), (20, 'A', 132, 90), (10, 'B', 131, 4), (20, 'B', 1, 2)]))
     coordination_run(path, quiet)
     after = coordination_run(path, events([(2000, 'A', 1, 2), (2000, 'B', 1, 2)]))
+    after = after.sort_values('TimeStamp').groupby(level=0).last()     # the bin of the first run is written when has_data finishes it
     assert after.loc['A', 'Pattern'] == 3 and after.loc['A', 'CycleLength'] == 90 and after.loc['B', 'Pattern'] == 4
 
 

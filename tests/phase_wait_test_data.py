@@ -193,17 +193,17 @@ raw_events.extend([
 ])
 
 # =============================================================================
-# SCENARIO 11: Invalid Phase Call → Invalid Phase Wait (Phase 10, Device A)
-# BUG FIX TEST: When a Phase Call (43) is not properly terminated with a Phase Drop (44)
-# before the next Phase Call (43), the Phase Call is "invalid".
-# Phase Wait events derived from an invalid Phase Call should also be invalid.
+# SCENARIO 11: A call not dropped before the next call (Phase 10, Device A)
+# Until 3.2.0 the Phase Wait of a call not ended by a 44 before the next 43 was invalid. That 43 always comes after the green
+# that ends the wait, so the verdict followed where runs were cut; since 3.2.0 a wait is judged on what is known at its end,
+# and both waits here are valid.
 #
 # Pattern: 43 → 1 → 7 → 43 → 1 → 7 → 44
 # - First 43 at 1300s: No 44 before next 43, so invalid Phase Call
 # - Second 43 at 1400s: Properly terminated with 44 at 1520s, so valid Phase Call
 #
 # Expected: 
-# - Phase Wait from 1300s→1330s = 30 seconds, IsValid=FALSE (invalid phase call)
+# - Phase Wait from 1300s→1330s = 30 seconds, IsValid=TRUE (the next 43 comes after the wait)
 # - NO persistent Phase Wait because new 43 resets the call state
 # - Phase Wait from 1400s→1430s = 30 seconds, IsValid=TRUE (valid phase call)
 # =============================================================================
@@ -259,18 +259,15 @@ expected_phase_wait = [
     
     # Scenario 10: No call - NO EVENT
     
-    # Scenario 11: Invalid Phase Call → Only the valid Phase Wait is expected here
-    # The two INVALID Phase Waits from 1300-1330 and 1340-1400 are NOT included
-    # because this list only contains valid (IsValid=True) events
+    # Scenario 11: both waits; the next 43 after the first comes after the wait, which is not read (3.2.0)
+    (DEVICE_A, ts(1300), ts(1330), 30.0, True, 'Phase Wait', 10),
     (DEVICE_A, ts(1400), ts(1430), 30.0, True, 'Phase Wait', 10),
 ]
 
 # Expected INVALID Phase Wait events (for bug fix test)
 # These are Phase Wait events that should have IsValid=False
 expected_invalid_phase_wait = [
-    # Scenario 11: Invalid Phase Call creates invalid Phase Wait events
-    # The first 43 at 1300s has no 44 before the next 43 at 1400s, so it's invalid
-    (DEVICE_A, ts(1300), ts(1330), 30.0, False, 'Phase Wait', 10),   # Invalid: 43→1
+    # None since 3.2.0: scenario 11's first wait is not judged by the call's later 43
 ]
 
 expected_df = pd.DataFrame(expected_phase_wait, columns=[

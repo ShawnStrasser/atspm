@@ -78,6 +78,7 @@ AGGREGATION_PARAMS = {
 # The table each synthetic row of the main unmatched file belongs to. Any other row is a timeline interval still open. 936 and 942
 # are every table's.
 STATE_TABLES = {**dict.fromkeys(range(927, 931), 'left_turn_gaps'), **dict.fromkeys(range(931, 935), 'coordination_agg'), 935: 'timeline', 955: 'timeline',
+                **dict.fromkeys((966, 967, 968), 'timeline'),
                 **dict.fromkeys((937, 943, 944, 945, 946, 947), 'ped'),
                 **dict.fromkeys((938, 939, 940, 941, 948, 949, 950, 964, 965), 'arrival_on_green'),
                 **dict.fromkeys((951, 952, 953, 954), 'yellow_red'), 956: 'actuations',
@@ -716,6 +717,19 @@ class SignalDataProcessor:
             GROUP BY DeviceId;
         """)
 
+    def _save_last_signal_ends(self):
+        """Saves the last event of each phase's green (1, 7), yellow (8, 9) and red (10, 11) when it is the end event, as synthetic
+        966, 967 and 968: timeline pairs two end events in a row across runs as within one (an invalid interval, events lost)."""
+        previous = self._table_exists('unmatched_previous')
+        parts = []
+        for start, end, code in ((1, 7, 966), (8, 9, 967), (10, 11, 968)):
+            old = f"UNION ALL SELECT TimeStamp, DeviceId, {end}, Parameter FROM unmatched_previous WHERE EventId = {code}" if previous else ""
+            parts.append(f"""SELECT TimeStamp, DeviceId, {code} AS EventId, Parameter, TRUE AS IsValid FROM (
+                SELECT DeviceId, Parameter, arg_max(TimeStamp, (TimeStamp, EventId)) AS TimeStamp, arg_max(EventId, (TimeStamp, EventId)) AS Last
+                FROM (SELECT TimeStamp, DeviceId, EventId, Parameter FROM raw_data WHERE EventId IN ({start}, {end}) {old})
+                GROUP BY DeviceId, Parameter) WHERE Last = {end}""")
+        self.conn.execute("INSERT INTO unmatched_events " + " UNION ALL ".join(parts))
+
     def _save_known_detectors(self):
         """Saves each detector's last on event (synthetic EventId 956), read by actuations. One silent in this run keeps its previous one."""
         previous = "UNION ALL SELECT TimeStamp, DeviceId, Parameter FROM unmatched_previous WHERE EventId = 956" if self._table_exists('unmatched_previous') else ""
@@ -1065,6 +1079,7 @@ class SignalDataProcessor:
 
                     if self.incremental_run:
                         self._save_last_phase_calls()
+                        self._save_last_signal_ends()
 
                     # timeline.sql invalidates completed intervals that overlap a controller clock update (181)
                     # window of 5 seconds either side. An unmatched event starting before a window ends will
@@ -1174,6 +1189,11 @@ class SignalDataProcessor:
                         'max_days_old': (self.unmatched_event_settings or {}).get('max_days_old', 14)}
             if 'split_failures' in names:
                 settings['split_fail_df_or_path'] = mode.state('sf_unmatched')
+            actuations = next((a for a in getattr(self, 'aggregations', []) if a['name'] == 'actuations'), None)
+            if mode.fresh and actuations and actuations['params'].get('fill_in_missing'):
+                # a recalculation starts with no state, but actuations' zeros need each detector's last actuation before it
+                settings['df_or_path'] = mode.known_detectors(self.raw_data, recalc['lo'],
+                                                              actuations['params'].get('known_detectors_max_days_old', 2))
             self.unmatched_event_settings = settings
             for agg in getattr(self, 'aggregations', []):
                 if agg['name'] == 'detector_health':
@@ -1217,13 +1237,13 @@ class SignalDataProcessor:
             mode.recalc_keep_window(outputs)
         self.conn.execute("BEGIN TRANSACTION")
         try:
-            if mode.fresh:      # every table the list writes, though this part wrote nothing to some
+            if recalc is not None and recalc.get('clear'):      # every table the list writes, though this part wrote nothing to some
                 names = {a['name'] for a in self.aggregations} - self._not_kept()
                 if 'detector_health' in names:
                     names.add('detector_health_findings')
                 mode.recalc_clear_window(sorted(set(outputs) | names))
-                if recalc['state']:
-                    mode.drop_device_history([HISTORY_TABLE, PED_HISTORY_TABLE])
+            if recalc is not None and recalc.get('drop_history'):
+                mode.drop_device_history([HISTORY_TABLE, PED_HISTORY_TABLE])
             for table in outputs:
                 mode.append(table)
             self._write_state(tables)

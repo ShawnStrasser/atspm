@@ -60,18 +60,11 @@ actual_offset_agg AS (
     GROUP BY 1, 2
 ),
 
--- Create time buckets based on all coordination events
--- Using has_data table as source of all DeviceId/TimeStamp combinations
+-- The bins: those has_data finishes in this run with a Score of 0.5 or more, each signal's own. A bin is written once, by the
+-- run that finishes it, with the values its events and the carried state give, so the rows are the same wherever runs are cut.
+-- A bin finished in this run whose events came in an earlier run takes the carried state, which those events last set.
 time_buckets AS (
-    SELECT DISTINCT TimeStamp, DeviceId FROM (
-        SELECT TimeStamp, DeviceId FROM has_data WHERE Score >= 0.5
-        UNION ALL
-        -- This table writes all a run has, so a bin has_data has not finished yet is written now
-        SELECT TIME_BUCKET(INTERVAL '{{bin_size}} minutes', TimeStamp), DeviceId FROM {{from_table}}
-        WHERE EventId <= 218
-          AND TIME_BUCKET(INTERVAL '{{bin_size}} minutes', TimeStamp) > COALESCE((SELECT MAX(TimeStamp) FROM has_data), TIMESTAMP '1970-01-01')
-    )
-    WHERE TimeStamp >= (SELECT TIME_BUCKET(INTERVAL '{{bin_size}} minutes', MIN(TimeStamp)) FROM {{from_table}})
+    SELECT DISTINCT TimeStamp, DeviceId FROM has_data WHERE Score >= 0.5
 ),
 
 {% if coord_state_found %}

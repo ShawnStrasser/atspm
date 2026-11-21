@@ -315,7 +315,7 @@ def load_data(conn,
                     event_id = _build_column_expression(column_map, 'EventId', use_alias=False)
                     known_days = max_days_old if known_detector_days is None else known_detector_days
                     where_clause = (f" WHERE CASE WHEN {event_id} IN (173, 174, 175) THEN TRUE"
-                                    f" WHEN {event_id} = 956 THEN {timestamp_filter} > TIMESTAMP '{min_timestamp}' - INTERVAL '{known_days} days'"
+                                    f" WHEN {event_id} = 956 THEN {timestamp_filter} > TIMESTAMP '{min_timestamp}' - INTERVAL '{known_days} days' - INTERVAL 1 DAY"
                                     f" ELSE {timestamp_filter} > TIMESTAMP '{min_timestamp}' - INTERVAL '{max_days_old} days' END")
                     parameter_select = _build_column_expression(column_map, 'Parameter')
                     # Check if IsValid column exists (for incremental processing with has_data validity tracking)

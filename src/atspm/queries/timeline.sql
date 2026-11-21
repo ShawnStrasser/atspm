@@ -8,14 +8,22 @@
 -- ties are on Parameter, so off comes before on.
 -- Pair matching start/end events into intervals with a validity flag.
 -- max_duration (seconds), when given, is a sanity check: intervals longer than that are marked invalid.
-{% macro paired_event(name, start_event, end_event, partition_cols='DeviceID, Parameter', order_by='TimeStamp, EventId', max_duration=none, source='UncommonEvents') -%}
+{% macro paired_event(name, start_event, end_event, partition_cols='DeviceID, Parameter', order_by='TimeStamp, EventId', max_duration=none, source='UncommonEvents', carried_end=none) -%}
 {{ name }}1 AS
 	(
 	SELECT *,
 		LEAD(TimeStamp) OVER (PARTITION BY {{ partition_cols }} ORDER BY {{ order_by }}) AS EndTime,
 		LEAD(EventId) OVER (PARTITION BY {{ partition_cols }} ORDER BY {{ order_by }}) AS NextEventId
+	{%- if carried_end is not none and unmatched %}
+	-- the stream's last event from earlier runs when it was an end event (synthetic {{ carried_end }}), so two end events in a
+	-- row are paired across runs as within one
+	FROM (SELECT TimeStamp, DeviceID, EventId, Parameter FROM {{ source }} WHERE EventId IN ({{ start_event }}, {{ end_event }})
+	      UNION ALL
+	      SELECT TimeStamp, DeviceID, {{ end_event }} AS EventId, Parameter FROM unmatched_previous WHERE EventId = {{ carried_end }})
+	{%- else %}
 	FROM {{ source }}
 	WHERE EventId IN ({{ start_event }}, {{ end_event }})
+	{%- endif %}
 	),
 {{ name }} AS
 	(
@@ -72,10 +80,10 @@ UncommonEvents AS MATERIALIZED
 {{ paired_event('AdvanceWarningOverlap', 71, 72) }},
 {{ paired_event('AdvanceWarningPhase', 55, 56) }},
 {{ paired_event('FYA', 32, 33) }},
-{{ paired_event('Green', 1, 7, source=from_table) }},
+{{ paired_event('Green', 1, 7, source=from_table, carried_end=966) }},
 -- Phase yellow/red clearance intervals over 10 seconds indicate bad data, so flag them invalid.
-{{ paired_event('Yellow', 8, 9, max_duration=10, source=from_table) }},
-{{ paired_event('Red', 10, 11, max_duration=10, source=from_table) }},
+{{ paired_event('Yellow', 8, 9, max_duration=10, source=from_table, carried_end=967) }},
+{{ paired_event('Red', 10, 11, max_duration=10, source=from_table, carried_end=968) }},
 {{ paired_event('OverlapPed', 67, 65) }},
 {{ paired_event('Ped', 21, 23) }},
 {{ paired_event('PhaseCall', 43, 44, source=from_table) }},
@@ -195,7 +203,8 @@ InvalidWindow AS
 -- 3. Track call state: call is active if most recent 43/44 was 43 (not 44)
 -- 4. 43→1 creates Phase Wait (and call state becomes active)
 -- 5. 7→1 creates Phase Wait ONLY if call is still active (no 44 since last 43)
--- 6. Phase Wait validity is inherited from the Phase Call validity (43 must eventually be followed by 44)
+-- 6. (Dropped in 3.2.0: whether the call is ended by a 44 before the next 43 is only known after the green that ends the wait, so a wait
+--    judged by it would differ with where runs are cut.)
 -- 7. A Phase Wait is invalid when the device logged no call on any phase during it or in the 15 minutes before it ended.
 --    The call state was then not being logged, so "no 44 since the last 43" means nothing. A controller can come back
 --    from an outage logging greens but no calls for days, and a phase its timing plan leaves out overnight then "waits"
@@ -276,6 +285,7 @@ PhaseWait_Combined AS (
 -- Invalid signal state events indicate missing/corrupt data during that time period
 -- Only include matched events (EndTime IS NOT NULL) - unmatched events at chunk boundaries
 -- will be resolved in subsequent chunks and shouldn't invalidate Phase Wait events
+-- Two end events in a row count too (events lost between them); the stream's last end event is carried (966 to 968).
 InvalidEvents AS (
     SELECT DeviceID, TimeStamp AS StartTime, EndTime FROM Green WHERE IsValid = FALSE AND EndTime IS NOT NULL
     UNION ALL
@@ -290,18 +300,19 @@ PhaseWait_DeviceCalls AS (
 PhaseWait_WithValidity AS (
     SELECT 
         pw.TimeStamp, pw.DeviceID, pw.EventID, pw.Parameter, pw.EndTime,
-        -- Phase Wait is invalid if: (1) underlying Phase Call is invalid, or
-        -- (2) any invalid event overlaps with this Phase Wait period, or
-        -- (3) the device was not logging calls (rule 7)
+        -- Phase Wait is invalid if: (1) an invalid green, yellow or red interval of the device that ended by the end of the wait
+        -- overlaps it, or (2) the device was not logging calls (rule 7), or (3) it spans a data gap (rule 8). Only what is known
+        -- when the wait ends counts, so the verdict is the same wherever runs are cut; an invalid interval that ended in an
+        -- earlier run while the wait was open marks its carried start (902/903) invalid there, which the wait inherits.
         -- Using proper overlap detection: ranges overlap if Start1 < End2 AND Start2 < End1
         CASE 
-            WHEN COALESCE(pc.IsValid, TRUE) = FALSE THEN FALSE
             WHEN COALESCE(dc.TimeStamp >= LEAST(pw.TimeStamp, pw.EndTime - INTERVAL 15 MINUTE), FALSE) = FALSE THEN FALSE
             WHEN EXISTS (
                 SELECT 1 FROM InvalidEvents ie 
                 WHERE ie.DeviceID = pw.DeviceID
                 AND pw.TimeStamp < ie.EndTime 
                 AND ie.StartTime < pw.EndTime
+                AND ie.EndTime <= pw.EndTime
             ) THEN FALSE
             {% if event_gap_schedule %}
             -- Rule 8: a wait spanning a data gap lost whatever happened during it
@@ -315,28 +326,27 @@ PhaseWait_WithValidity AS (
             ELSE TRUE
         END AS IsValid
     FROM PhaseWait_Combined pw
-    LEFT JOIN PhaseCall pc 
-        ON pw.DeviceID = pc.DeviceID 
-        AND pw.Parameter = pc.Parameter
-        AND pw.TimeStamp >= pc.TimeStamp 
-        AND pw.TimeStamp < pc.EndTime
     -- The device's latest call at or before the end of the wait
     ASOF LEFT JOIN PhaseWait_DeviceCalls dc
         ON pw.DeviceID = dc.DeviceID
         AND pw.EndTime >= dc.TimeStamp
 ),
 -- Unmatched events for incremental processing
+-- A wait still open (its carried start, 902 or 903) is invalid once an invalid interval of its device ends after it began: the
+-- wait will overlap it and end after it, so it would be invalid in one run too. The next run's wait inherits the verdict.
 PhaseWait_UnmatchedCall AS (
-    SELECT TimeStamp, DeviceID, 902 AS EventID, Parameter, NULL::TIMESTAMP AS EndTime, FALSE AS IsValid
-    FROM PhaseWait_Events
-    WHERE EventId IN (43, 902) AND NextEventId IS NULL
-      AND (LastResetTime IS NULL OR TimeStamp > LastResetTime)
+    SELECT pw.TimeStamp, pw.DeviceID, 902 AS EventID, pw.Parameter, NULL::TIMESTAMP AS EndTime,
+           NOT EXISTS (SELECT 1 FROM InvalidEvents ie WHERE ie.DeviceID = pw.DeviceID AND ie.EndTime > pw.TimeStamp) AS IsValid
+    FROM PhaseWait_Events pw
+    WHERE pw.EventId IN (43, 902) AND pw.NextEventId IS NULL
+      AND (pw.LastResetTime IS NULL OR pw.TimeStamp > pw.LastResetTime)
 ),
 PhaseWait_UnmatchedGreenEnd AS (
-    SELECT TimeStamp, DeviceID, 903 AS EventID, Parameter, NULL::TIMESTAMP AS EndTime, FALSE AS IsValid
-    FROM PhaseWait_Events
-    WHERE EventId IN (7, 903) AND NextEventId IS NULL AND CallIsActive = TRUE
-      AND (LastResetTime IS NULL OR TimeStamp > LastResetTime)
+    SELECT pw.TimeStamp, pw.DeviceID, 903 AS EventID, pw.Parameter, NULL::TIMESTAMP AS EndTime,
+           NOT EXISTS (SELECT 1 FROM InvalidEvents ie WHERE ie.DeviceID = pw.DeviceID AND ie.EndTime > pw.TimeStamp) AS IsValid
+    FROM PhaseWait_Events pw
+    WHERE pw.EventId IN (7, 903) AND pw.NextEventId IS NULL AND pw.CallIsActive = TRUE
+      AND (pw.LastResetTime IS NULL OR pw.TimeStamp > pw.LastResetTime)
 ),
 PhaseWait_UnmatchedGreenStart AS (
     SELECT TimeStamp, DeviceID, 904 AS EventID, Parameter, NULL::TIMESTAMP AS EndTime, FALSE AS IsValid

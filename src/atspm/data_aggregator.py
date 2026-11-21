@@ -77,7 +77,8 @@ def aggregate_data(conn, aggregation_name, to_sql, **kwargs):
                 DeviceId, 
                 EventId, 
                 Parameter,
-                TRUE AS IsValid
+                -- a carried wait start keeps its verdict (timeline.sql); the rest are judged by signal_data_processor
+                CASE WHEN EventId IN (902, 903) THEN IsValid ELSE TRUE END AS IsValid
             FROM timeline t
             WHERE EndTime IS NULL AND EventId != 901; """
         if live_mode:
@@ -124,58 +125,24 @@ def aggregate_data(conn, aggregation_name, to_sql, **kwargs):
     # These are coordination state markers, not timeline events, so IsValid is always TRUE
     # Only save state if running incrementally (unmatched_events table exists)
     if aggregation_name == 'coordination_agg' and kwargs.get('incremental_run', False):
-        query += """
-        INSERT INTO unmatched_events
-        SELECT 
-            MAX(TimeStamp) AS TimeStamp,
-            DeviceId,
-            931 AS EventId,
-            LAST(Pattern ORDER BY TimeStamp) AS Parameter,
-            TRUE AS IsValid
-        FROM coordination_agg
-        GROUP BY DeviceId
-        HAVING LAST(Pattern ORDER BY TimeStamp) != 0;
-        
-        INSERT INTO unmatched_events
-        SELECT 
-            MAX(TimeStamp) AS TimeStamp,
-            DeviceId,
-            932 AS EventId,
-            LAST(CycleLength ORDER BY TimeStamp) AS Parameter,
-            TRUE AS IsValid
-        FROM coordination_agg
-        GROUP BY DeviceId
-        HAVING LAST(CycleLength ORDER BY TimeStamp) != 0;
-        
-        INSERT INTO unmatched_events
-        SELECT 
-            MAX(TimeStamp) AS TimeStamp,
-            DeviceId,
-            933 AS EventId,
-            LAST(ActualCycleLength ORDER BY TimeStamp) AS Parameter,
-            TRUE AS IsValid
-        FROM coordination_agg
-        GROUP BY DeviceId
-        HAVING LAST(ActualCycleLength ORDER BY TimeStamp) != 0;
-        
-        INSERT INTO unmatched_events
-        SELECT 
-            MAX(TimeStamp) AS TimeStamp,
-            DeviceId,
-            934 AS EventId,
-            LAST(ActualOffset ORDER BY TimeStamp) AS Parameter,
-            TRUE AS IsValid
-        FROM coordination_agg
-        GROUP BY DeviceId
-        HAVING LAST(ActualOffset ORDER BY TimeStamp) != 0;
-        """
-        # A device with no bin in this run has not changed its plan: it keeps its state for the next run
-        if kwargs.get('coord_state_found', False):
-            query += """
+        # The last value of each over every event the device has had, not just its finished bins: the bin a later run finishes
+        # takes it. Stamped with the device's last event (a device with none in this run keeps its state as it was).
+        previous = kwargs.get('coord_state_found', False)
+        sources = {
+            931: "SELECT StartTime AS t, DeviceId, EventValue AS v FROM timeline WHERE EventClass = 'Pattern Change'",
+            932: "SELECT StartTime AS t, DeviceId, EventValue AS v FROM timeline WHERE EventClass = 'Cycle Length Change'",
+            933: f"SELECT TimeStamp AS t, DeviceId, Parameter AS v FROM {kwargs['from_table']} WHERE EventId = 316",
+            934: f"SELECT TimeStamp AS t, DeviceId, Parameter AS v FROM {kwargs['from_table']} WHERE EventId = 318",
+        }
+        for code, source in sources.items():
+            old = f" UNION ALL SELECT TimeStamp, DeviceId, Parameter FROM unmatched_previous WHERE EventId = {code}" if previous else ''
+            query += f"""
             INSERT INTO unmatched_events
-            SELECT TimeStamp, DeviceId, EventId, Parameter, IsValid
-            FROM unmatched_previous
-            WHERE EventId BETWEEN 931 AND 934 AND DeviceId NOT IN (SELECT DeviceId FROM coordination_agg);
+            SELECT COALESCE(l.Last_Event, MAX(s.t)) AS TimeStamp, s.DeviceId, {code} AS EventId, LAST(s.v ORDER BY s.t, s.v) AS Parameter, TRUE AS IsValid
+            FROM ({source}{old}) s
+            LEFT JOIN (SELECT DeviceId, MAX(TimeStamp) AS Last_Event FROM {kwargs['from_table']} GROUP BY 1) l ON l.DeviceId = s.DeviceId
+            GROUP BY s.DeviceId, l.Last_Event
+            HAVING LAST(s.v ORDER BY s.t, s.v) != 0;
             """
 
     try:
