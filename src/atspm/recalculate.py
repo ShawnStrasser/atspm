@@ -18,19 +18,34 @@ of those devices there, with the state in the same transaction:
   as a run without conn judges it: its bins in the period and the findings of the window. Its health state is then removed, so its
   health starts again at the next run and no later check judges the period again. Each window is read whole (not in parts of
   max_hours): with max_hours, in batches of as many devices as would read max_hours each.
-Intervals that started before start keep their rows. Each part reads at most max_hours (the first also its lead-in, the last its
-lead-out) and is committed on its own."""
+Intervals that started before start keep their rows. Each part reads at most max_hours, up to the next edge of a grid of max_hours
+(the first reads its lead-in and on past start to the first edge, the last its lead-out), and is committed on its own. A device's lead-in is lead_in_hours, or longer: back to its fifth-last bin with events before
+start (up to max_days_old), so has_data remembers four bins with events however long the device was silent before start.
+
+A recalculation cut short (an error, a shutdown, the process killed) is finished by the next run() or recalculate() of its devices:
+its first part records it in the schema's recalc_progress with the rows it first replaces, and the whole recalculation is done again
+(both kinds replace their window, so doing one again is safe); the record goes when it is done. Until then a run reads none of its
+devices. One that is still running (in this process: DuckDB allows one process to write) is left alone, and recalculate() refuses
+its devices. A chain's own state schema left by a recalculation cut short is dropped at the next run() or recalculate()."""
 import os
+import re
+import threading
 
 import pandas as pd
 
-from .conn_mode import positions
+from .conn_mode import PROGRESS_TABLE, positions
 from .signal_data_processor import SignalDataProcessor
 from .utils import v_print
 
 
+# The recalculations running in this process, by token: theirs is the record in recalc_progress and the chain schema atspm_recalc_<token>
+_ACTIVE = set()
+_ACTIVE_LOCK = threading.Lock()
+CHAIN_SCHEMA = re.compile(r'atspm_recalc_([0-9a-f]{8})')
+
+
 def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', output_schema=None, raw_data=None, detector_config=None,
-                bin_size=15, lead_in_hours=1, lead_out_hours=0.5, max_hours=24, verbose=1, **settings):
+                bin_size=15, lead_in_hours=1, lead_out_hours=0.5, max_hours=24, verbose=1, _adopt=(), **settings):
     """Works out [start, end) again for these devices on the app's connection, replacing their rows there in the output tables and,
     where the period reaches a device's position, its state (see the module docstring). The other settings are the run's: the same
     aggregations, schema and output_schema as the runs that wrote the rows. Returns the devices whose state moved (rebuilt, or
@@ -51,6 +66,28 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
         lead_in = max(lead_in, pd.Timedelta(days=health.get('horizon_days', 3) + 1))
     common = dict(conn=conn, aggregations=aggregations, schema=schema, output_schema=output_schema, raw_data=raw_data,
                   detector_config=detector_config, bin_size=bin_size, verbose=verbose, **settings)
+    if not _adopt:      # a recalculation of these devices cut short is finished first
+        resume(conn, devices, **{k: v for k, v in common.items() if k != 'conn'})
+    busy = [str(d) for d in devices if str(d) in set(_progress(conn, schema, active=True).DeviceId)]
+    if busy:
+        raise RuntimeError(f"devices {busy} are being recalculated already")
+    token = os.urandom(4).hex()
+    mine = {token, *_adopt}     # the records it finishes count as running too, so a run inside it (behind) does not finish them again
+    with _ACTIVE_LOCK:
+        _ACTIVE.update(mine)
+    try:
+        result = _recalculate(common, devices, start, end, health, lead_in, step, lead_in_hours, lead_out_hours, max_hours, token, verbose)
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE.difference_update(mine)
+    _clear_progress(conn, schema, (token, *_adopt), devices)
+    return result
+
+
+def _recalculate(common, devices, start, end, health, lead_in, step, lead_in_hours, lead_out_hours, max_hours, token, verbose):
+    conn, schema, output_schema = common['conn'], common['schema'], common['output_schema']
+    aggregations, bin_size = common['aggregations'], common['bin_size']
+    record = dict(token=token, start=start, end=end, lead_in=lead_in_hours, lead_out=lead_out_hours, max_hours=max_hours, schema=schema)
     pos = {str(d): pd.Timestamp(p) for d, p in positions(conn, schema, bin_size)[['DeviceId', 'Position']].itertuples(index=False)
            if not pd.isna(p)}
     behind = [d for d in devices if str(d) in pos and pos[str(d)] <= start]
@@ -73,14 +110,16 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
             dropped[table] = dropped.get(table, 0) + n
 
     # reaching the position: rebuilt from start less the lead-in on to end, the state with it
-    left = list(reaching)
+    left, rebuilt = list(reaching), []
     while left:
         processor = SignalDataProcessor(**common, devices=left, end=end, max_hours=max_hours,
                                    _recalc={'lo': start - lead_in, 'caps': {d: end for d in left}, 'start': start, 'end': None, 'state': True,
-                                            'clear': (start, None), 'open_after': end, 'drop_history': True})
+                                            'clear': (start, None), 'open_after': end, 'drop_history': True,
+                                            'record': dict(record, mode='reaching')})
         done, more = part(processor)
         if not done:
             break
+        rebuilt += done
         while more:     # the rest of their way to end goes on from the state just rebuilt, still writing only rows from start on
             more = part(SignalDataProcessor(**common, devices=done, end=end, max_hours=max_hours,
                                              _recalc={'start': start, 'end': None, 'state': True, 'fresh': False}))[1]
@@ -102,7 +141,7 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
             while left:
                 done, _ = part(SignalDataProcessor(**judge, devices=left, end=end, _recalc={
                     'lo': start - lead_in, 'caps': {d: end for d in left}, 'start': start, 'end': None, 'state': False,
-                    'clear': (start, None), 'judge': True}))
+                    'clear': (start, None), 'judge': True, 'record': dict(record, mode='reaching')}))
                 if not done:
                     break
                 left = _without(left, done)
@@ -115,7 +154,7 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
             reach = max(reach, end.ceil('D') + step)
         width = pd.Timedelta(hours=max_hours).ceil(step) if max_hours else reach - start
         edges = sorted(set([e for e in pd.date_range(start, reach, freq=width) if e < reach] + [reach]))
-        chain = dict(common, schema=f"atspm_recalc_{os.urandom(4).hex()}", output_schema=output_schema or schema)
+        chain = dict(common, schema=f"atspm_recalc_{token}", output_schema=output_schema or schema)
         # no part reads past a device's position: what is still open there, its live state holds and a later run writes
         held = {str(d): pos[str(d)] for d in inside}
         try:
@@ -123,7 +162,7 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
             while left:     # the first part, from start less the lead-in, with no state
                 done, _ = part(SignalDataProcessor(**chain, devices=left, end=first, _recalc={
                     'lo': start - lead_in, 'caps': {d: min(first, held[str(d)]) for d in left}, 'start': start, 'end': end, 'state': True,
-                    'clear': (start, first)}))
+                    'clear': (start, first), 'record': dict(record, mode='inside')}))
                 if not done:
                     break
                 left = _without(left, done)
@@ -150,13 +189,79 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
         finally:
             with conn.cursor() as cursor:
                 cursor.execute(f'DROP SCHEMA IF EXISTS "{chain["schema"]}" CASCADE')
-    return Recalculated(reaching + behind, dropped)
+    # a reaching device with no events in its read did not move
+    return Recalculated([d for d in reaching if str(d) in {str(x) for x in rebuilt}] + behind, dropped)
 
 
-# What the chain's state keeps that is not a cycle, interval or bin still to write: each device's last event (936), ped press (937),
-# next ped bin and last activity (944, 945), last phase call (955), each detector's last actuation (956), each phase's last green,
-# yellow and red end (966 to 968), coordination's plan, cycle and offset (931 to 934) and has_data's memory (970 to 999)
-MEMORY = (936, 937, 944, 945, 955, 956, 966, 967, 968, 931, 932, 933, 934)
+def resume(conn, devices=None, **settings):
+    """Finishes the recalculations of these devices (None: all) that were cut short, as recorded in the schema's recalc_progress,
+    each done again whole with its own start, end, lead-in, lead-out and max_hours and these settings (the runs' own: aggregations,
+    schema, output_schema, ...). One still running in this process is left alone. Also drops the state schemas of chains cut short.
+    run() calls it; returns the devices finished."""
+    schema = settings.get('schema', 'atspm')
+    _sweep_chains(conn)
+    records = _progress(conn, schema, active=False)
+    if devices is not None:
+        asked = {str(d): d for d in devices}
+        records = records[records.DeviceId.isin(asked)]
+    else:
+        asked = {}
+    finished = []
+    for (start, end, lead_in, lead_out, max_hours), group in records.groupby(['Start', 'End', 'LeadIn', 'LeadOut', 'MaxHours'], dropna=False):
+        ids = [asked.get(d, d) for d in dict.fromkeys(group.DeviceId)]
+        v_print(f"recalculate: finishing the recalculation of devices {ids} from {start} to {end} cut short", settings.get('verbose', 1))
+        recalculate(conn, ids, start, end, lead_in_hours=lead_in, lead_out_hours=lead_out,
+                    max_hours=None if pd.isna(max_hours) else max_hours, _adopt=tuple(group.Token.unique()), **settings)
+        finished += ids
+    return finished
+
+
+def _progress(conn, schema, active=None):
+    """The recalculations recorded as in progress: DeviceId (text), Start, End, Mode, LeadIn, LeadOut, MaxHours, Token. active: True,
+    only those still running in this process; False, only those cut short; None, all."""
+    with conn.cursor() as cursor:
+        if not cursor.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = ? "
+                              "AND table_name = ?", [schema, PROGRESS_TABLE]).fetchall()[0][0]:
+            return pd.DataFrame(columns=['DeviceId', 'Start', 'End', 'Mode', 'LeadIn', 'LeadOut', 'MaxHours', 'Token'])
+        rows = cursor.execute(f'SELECT * FROM "{schema}"."{PROGRESS_TABLE}"').df()
+    with _ACTIVE_LOCK:
+        running = set(_ACTIVE)
+    if active is None:
+        return rows
+    return rows[rows.Token.isin(running) == active]
+
+
+def _clear_progress(conn, schema, tokens, devices):
+    """A recalculation done: its record (and those it finished) goes, and the table too once empty."""
+    with conn.cursor() as cursor:
+        if not cursor.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = ? "
+                              "AND table_name = ?", [schema, PROGRESS_TABLE]).fetchall()[0][0]:
+            return
+        target = f'"{schema}"."{PROGRESS_TABLE}"'
+        cursor.execute(f"DELETE FROM {target} WHERE Token IN (SELECT unnest(?::VARCHAR[])) AND DeviceId IN (SELECT unnest(?::VARCHAR[]))",
+                       [list(tokens), [str(d) for d in devices]])
+        if not cursor.execute(f"SELECT count(*) FROM {target}").fetchall()[0][0]:
+            cursor.execute(f"DROP TABLE {target}")
+
+
+def _sweep_chains(conn):
+    """Drops the state schemas of recalculation chains cut short (their recalculation is not running in this process)."""
+    with conn.cursor() as cursor:
+        names = [r[0] for r in cursor.execute("SELECT schema_name FROM duckdb_schemas() WHERE database_name = current_database() "
+                                              "AND schema_name LIKE 'atspm_recalc_%'").fetchall()]
+        with _ACTIVE_LOCK:
+            running = set(_ACTIVE)
+        for name in names:
+            found = CHAIN_SCHEMA.fullmatch(name)
+            if found and found.group(1) not in running:
+                cursor.execute(f'DROP SCHEMA IF EXISTS "{name}" CASCADE')
+
+
+# What the chain's state keeps that is not a cycle, interval or bin still to write: each device's last bin with data (935) and last
+# event (936), ped press (937), unique actuations of bins written already (943), next ped bin and last activity (944, 945), last phase
+# call (955), each detector's last actuation (956), each phase's last green, yellow and red end (966 to 968), coordination's plan, cycle
+# and offset (931 to 934) and has_data's memory (970 to 999)
+MEMORY = (935, 936, 937, 943, 944, 945, 955, 956, 966, 967, 968, 931, 932, 933, 934)
 
 
 def _still_open(conn, schema, devices, start, end):

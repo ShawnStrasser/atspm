@@ -10,7 +10,9 @@ Each device goes on from its own position: where its last read ended (device_pos
 last event in unmatched_events or sf_unmatched, else detector_health's last bin). A run reads each device's events from its position up to the last bin its own
 events reach (its last event, a second on, floored to the bin), and never at or after end, so a device that reports late goes on
 from where it was at a later run, and one that is silent waits. A device with no state starts at start, or at its first event.
-Devices with nothing new are not touched. With max_hours each device reads at most that much, and run() goes on in further runs.
+Devices with nothing new are not touched. With max_hours each device reads at most that much, up to the next edge of a fixed grid of
+max_hours (so devices at different positions are read together), and run() goes on in further parts, which reuse what the first part
+found of the devices and their last events.
 
 Outputs go into a table of the output schema by name, cast to its column types, so an app's own existing tables can take them: a
 float NaN goes in as NULL, a row with NULL in a NOT NULL column is left out (counted in the processor's dropped_rows and printed),
@@ -36,6 +38,7 @@ INTERNAL_TABLES = {'raw_data', 'detector_config', 'unmatched_previous', 'sf_unma
 # signal. health_ped_history: added to, and kept for the ped sudden stop's look-back.
 STATE_TABLES = ('unmatched_events', 'sf_unmatched', 'health_state', 'device_positions')
 POSITIONS_TABLE = 'device_positions'    # each device's position: the end of its last read
+PROGRESS_TABLE = 'recalc_progress'      # recalculate(): each device's recalculation not finished yet (see recalculate.py)
 HISTORY_TABLE = 'health_rows'
 PED_HISTORY_TABLE = 'health_ped_history'
 HEALTH_RUN_ID = 9605        # atspm-detector's code for a run a signal's health state lists
@@ -44,6 +47,9 @@ HEALTH_MARKERS = (9602, 9603, 9604, 9605)     # atspm-detector's per-signal mark
 LAST_EVENT = 936            # unmatched_events' row of each device's last event
 RAW_COLUMNS = {'TimeStamp', 'DeviceId', 'EventId', 'Parameter'}
 CONFIG_COLUMNS = {'deviceid', 'phase', 'parameter', 'function'}
+# The in-memory databases runs attach for their work and their raw events, exactly: never the app's tables (an app's own database
+# may be named atspm_anything)
+STORE_NAMES = r'atspm_(work|raw)_[0-9a-f]{12}'
 PATH_LIKE = re.compile(r'[\\/*]|\.(parquet|csv|json)$', re.IGNORECASE)
 
 
@@ -87,16 +93,16 @@ def check_settings(settings):
     return start, end
 
 
-def positions_sql(mode, bin_size=15):
+def positions_sql(mode, bin_size=15, device_type='BIGINT'):
     """SQL of each device's positions in the state's schema: DeviceId, Position (where the next run reads from: the end of its last
     read, kept in device_positions; for a state from before 3.2, the measures', else detector_health's), Measures_Position (the end
     of the bin of its last event in unmatched_events or sf_unmatched), Health_Position (the end of detector_health's last bin)."""
     b = f"INTERVAL '{int(bin_size)} minutes'"
     held = []
     if mode._exists('unmatched_events'):
-        held.append(f"SELECT DeviceId, TimeStamp::TIMESTAMP AS t FROM {mode.target('unmatched_events')} WHERE EventId = {LAST_EVENT}")
+        held.append(f"SELECT DeviceId, TimeStamp::TIMESTAMP AS t FROM {mode.target('unmatched_events')} WHERE EventId = {LAST_EVENT} AND DeviceId IS NOT NULL")
     if mode._exists('sf_unmatched'):
-        held.append(f"SELECT DeviceId, TimeStamp::TIMESTAMP AS t FROM {mode.target('sf_unmatched')}")
+        held.append(f"SELECT DeviceId, TimeStamp::TIMESTAMP AS t FROM {mode.target('sf_unmatched')} WHERE DeviceId IS NOT NULL")
     parts = []
     if held:
         parts.append(f"SELECT DeviceId, time_bucket({b}, max(t)) + {b} AS m, NULL::TIMESTAMP AS h, NULL::TIMESTAMP AS r FROM ({' UNION ALL '.join(held)}) GROUP BY 1")
@@ -104,9 +110,10 @@ def positions_sql(mode, bin_size=15):
         parts.append(f"""SELECT DeviceId, NULL::TIMESTAMP AS m, max(TimeStamp)::TIMESTAMP AS h, NULL::TIMESTAMP AS r FROM {mode.target('health_state')}
                          WHERE EventId = {HEALTH_BINS_THROUGH} AND DeviceId IS NOT NULL GROUP BY 1""")
     if mode._exists(POSITIONS_TABLE):
-        parts.append(f"SELECT DeviceId, NULL::TIMESTAMP AS m, NULL::TIMESTAMP AS h, Position::TIMESTAMP AS r FROM {mode.target(POSITIONS_TABLE)}")
+        parts.append(f"SELECT DeviceId, NULL::TIMESTAMP AS m, NULL::TIMESTAMP AS h, Position::TIMESTAMP AS r FROM {mode.target(POSITIONS_TABLE)} "
+                     "WHERE DeviceId IS NOT NULL")
     if not parts:
-        return "SELECT NULL::BIGINT AS DeviceId, NULL::TIMESTAMP AS Position, NULL::TIMESTAMP AS Measures_Position, NULL::TIMESTAMP AS Health_Position WHERE false"
+        return f"SELECT NULL::{device_type} AS DeviceId, NULL::TIMESTAMP AS Position, NULL::TIMESTAMP AS Measures_Position, NULL::TIMESTAMP AS Health_Position WHERE false"
     return f"""SELECT DeviceId, coalesce(max(r), max(m), max(h)) AS Position, max(m) AS Measures_Position, max(h) AS Health_Position
                FROM ({' UNION ALL '.join(parts)}) GROUP BY 1"""
 
@@ -116,9 +123,12 @@ def positions(conn, schema='atspm', bin_size=15):
     here on), Measures_Position and Health_Position (the measures' and detector_health's). Events inserted later before a device's
     Position are not read by a run: recalculate() that period. No state: no rows."""
     mode = ConnMode.__new__(ConnMode)
-    mode.cursor, mode.schema = conn, schema
-    mode.app_db = conn.execute("SELECT current_database()").fetchall()[0][0]
-    return conn.execute(f"{positions_sql(mode, bin_size)} ORDER BY 1").df()
+    mode.cursor, mode.schema = conn.cursor(), schema
+    try:
+        mode.app_db = mode.cursor.execute("SELECT current_database()").fetchall()[0][0]
+        return mode.cursor.execute(f"{positions_sql(mode, bin_size)} ORDER BY 1").df()
+    finally:
+        mode.cursor.close()
 
 
 MOVED_TABLES = ('unmatched_events', 'sf_unmatched', 'health_state', 'health_rows', 'health_ped_history')
@@ -223,7 +233,7 @@ def check_no_conn_settings(settings):
 class ConnMode:
     """What a processor needs to run on an app's connection: its cursor, the names it attached, and the app's tables."""
 
-    def __init__(self, app, start, end, devices, schema, verbose, output_schema=None, output_names=(), recalc=None):
+    def __init__(self, app, start, end, devices, schema, verbose, output_schema=None, output_names=(), recalc=None, seen=None):
         self.cursor = app.cursor()
         self.app_db = self.cursor.execute("SELECT current_database()").fetchall()[0][0]
         tag = os.urandom(6).hex()
@@ -241,6 +251,11 @@ class ConnMode:
         # with no state and the app's rows in the window deleted; later parts go on from the state it rebuilt}.
         self.recalc = recalc
         self.fresh = recalc is not None and recalc.get('fresh', True)
+        # atspm-detector's live stores have fixed names: close() detaches them only when this run attached them
+        self.attached_before = {r[0] for r in self.cursor.execute("SELECT database_name FROM duckdb_databases()").fetchall()}
+        self.seen = seen         # run()'s later parts: the devices and last events its first part found (see make_plan)
+        self.seen_found = None   # what this part found, for the next
+        self.fresh_spec = None
         self.cursor.execute(f"ATTACH ':memory:' AS {self.work_db}; USE {self.work_db}")
 
     # ---- the app's tables
@@ -272,8 +287,9 @@ class ConnMode:
         rows = self.cursor.execute("""
             SELECT database_name, schema_name, table_name FROM duckdb_columns()
             WHERE table_name = ? AND (? IS NULL OR schema_name = ?) AND (? IS NULL OR database_name = ?)
-              AND database_name NOT IN ('system', 'temp') AND database_name NOT LIKE 'atspm_%' GROUP BY ALL""",
-            [parts[-1], *([parts[-2]] * 2 if len(parts) > 1 else [None] * 2), *([parts[0]] * 2 if len(parts) == 3 else [None] * 2)]).fetchall()
+              AND database_name NOT IN ('system', 'temp') AND NOT regexp_full_match(database_name, ?) GROUP BY ALL""",
+            [parts[-1], *([parts[-2]] * 2 if len(parts) > 1 else [None] * 2), *([parts[0]] * 2 if len(parts) == 3 else [None] * 2),
+             STORE_NAMES]).fetchall()
         if len(parts) < 3:
             rows = [r for r in rows if r[0] == self.app_db] or rows
         if len(rows) > 1 and len(parts) == 1:
@@ -356,39 +372,40 @@ class ConnMode:
         ref, dev, stamp = self._raw_columns(raw)
         self.convert_legacy_health_state()
         b = f"INTERVAL '{int(bin_size)} minutes'"
-        self.cursor.execute(f"CREATE OR REPLACE TEMP TABLE atspm_positions AS {positions_sql(self, bin_size)}")
+        # no state yet: the positions take the events' DeviceId type, to compare with them and the caller's devices
+        device_type = self.cursor.execute(f"DESCRIBE SELECT {dev} FROM {ref}").fetchall()[0][1]
+        self.cursor.execute(f"CREATE OR REPLACE TEMP TABLE atspm_positions AS {positions_sql(self, bin_size, device_type)}")
         asked = f" AND {dev} IN (SELECT DeviceId FROM {self.requested})" if self.requested else ''
         asked_p = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.requested})" if self.requested else ''
-        # Each device's last event, looked for from its own position however old (and from start for devices with no state): one
-        # scan from the oldest position, which the TimeStamp zone maps prune to, up to an hour past end (an event at or after end is
-        # all a device needs to have reached end). A device found there with no state starts at its first event, however old.
         known = self.cursor.execute(f"SELECT min(Position) FROM temp.atspm_positions{asked_p}").fetchall()[0][0]
         known = None if known is None else pd.Timestamp(known)
         floor = min([t for t in (start, known) if t is not None], default=None)
-        if self.fresh:     # every device read from the recalculation's start less its lead-in, with no state
-            floor = self.recalc['lo']
-            self.cursor.execute(f"UPDATE temp.atspm_positions SET Position = TIMESTAMP '{floor}'")
-            self.cursor.execute(f"""INSERT INTO temp.atspm_positions (DeviceId, Position) SELECT DeviceId, TIMESTAMP '{floor}'
-                                    FROM {self.requested} WHERE DeviceId NOT IN (SELECT DeviceId FROM temp.atspm_positions)""")
-        since = ('' if floor is None else f" AND {stamp} >= TIMESTAMP '{floor}'") + f" AND {stamp} < TIMESTAMP '{end + pd.Timedelta(hours=1)}'"
-        self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_seen AS SELECT {dev} AS DeviceId, min({stamp})::TIMESTAMP AS a,
-            max({stamp})::TIMESTAMP AS z FROM {ref} WHERE {stamp} IS NOT NULL{since}{asked} GROUP BY 1""")
-        if start is None and floor is not None and not self.fresh:
-            # devices with no state start at their first event, however old: those seen above, and those with events in the new_days
-            # (max_days_old) before end that lie before the oldest position (a signal offline at the first run, its history late)
-            older = end - pd.Timedelta(days=new_days)
-            extra = '' if older >= floor else f"""UNION SELECT DISTINCT {dev} FROM {ref} WHERE {stamp} >= TIMESTAMP '{older}'
-                AND {stamp} < TIMESTAMP '{floor}'{asked}"""
-            self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_new AS SELECT * FROM (SELECT DeviceId FROM temp.atspm_seen {extra})
-                WHERE DeviceId NOT IN (SELECT DeviceId FROM temp.atspm_positions)""")
-            if self.cursor.execute("SELECT count(*) FROM temp.atspm_new").fetchall()[0][0]:
-                self.cursor.execute("DELETE FROM temp.atspm_seen WHERE DeviceId IN (SELECT DeviceId FROM temp.atspm_new)")
-                self.cursor.execute(f"""INSERT INTO temp.atspm_seen SELECT {dev}, min({stamp})::TIMESTAMP, max({stamp})::TIMESTAMP FROM {ref}
-                    WHERE {stamp} IS NOT NULL AND {stamp} < TIMESTAMP '{end + pd.Timedelta(hours=1)}'
-                      AND {dev} IN (SELECT DeviceId FROM temp.atspm_new) GROUP BY 1""")
-        cap = '' if max_hours is None else f"INTERVAL ({int(max_hours * 60)}) MINUTE"
-        hi = f"least(hi0, lo + {cap})" if cap else 'hi0'
-        more = f"hi0 > lo + {cap}" if cap else 'false'
+        if self.fresh:     # every device read from its own lead-in before the recalculation's start, with no state
+            self._fresh_positions(ref, dev, stamp, bin_size, new_days)
+            floor = pd.Timestamp(self.cursor.execute("SELECT min(Position) FROM temp.atspm_positions").fetchall()[0][0])
+        if self.seen is not None and not self.fresh:
+            # a later part of run(): the devices and their last events as the first part found them (new devices have positions now)
+            self.cursor.register('atspm_seen_in', self.seen)
+            self.cursor.execute("CREATE OR REPLACE TEMP TABLE atspm_seen AS SELECT * FROM atspm_seen_in")
+            self.cursor.unregister('atspm_seen_in')
+            self.seen_found = self.seen     # and for the part after this one
+        else:
+            self._scan_seen(ref, dev, stamp, start, end, floor, asked, new_days)
+            if not self.fresh:
+                self.seen_found = self.cursor.execute("SELECT * FROM temp.atspm_seen").df()
+        if self.recalc is None and self._exists(PROGRESS_TABLE):
+            # a recalculation of theirs was cut short: they wait until it is finished (run() and recalculate() finish it first)
+            self.cursor.execute(f"""DELETE FROM temp.atspm_seen WHERE CAST(DeviceId AS VARCHAR) IN
+                                    (SELECT DeviceId FROM {self.target(PROGRESS_TABLE)})""")
+        # Parts on a fixed grid of max_hours: devices at different positions end their reads at the same edge and are read together.
+        # A recalculation's first read (from its lead-in) goes on to the first edge past its start.
+        minutes = None if max_hours is None else int(max_hours * 60)
+        base = 'lo'
+        if self.fresh and self.recalc.get('start') is not None:
+            base = f"greatest(lo, TIMESTAMP '{pd.Timestamp(self.recalc['start'])}')"
+        edge = '' if minutes is None else f"time_bucket(INTERVAL ({minutes}) MINUTE, {base}) + INTERVAL ({minutes}) MINUTE"
+        hi = f"least(hi0, {edge})" if edge else 'hi0'
+        more = f"hi0 > {edge}" if edge else 'false'
         start_sql = 'NULL::TIMESTAMP' if start is None else f"TIMESTAMP '{start}'"
         self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_plan AS
             WITH d AS (SELECT s.DeviceId, coalesce(p.Position, {start_sql}, time_bucket({b}, s.a)) AS lo,
@@ -410,8 +427,65 @@ class ConnMode:
         lo, hi, n, more = self.cursor.execute("SELECT min(atspm_lo), max(atspm_hi), count(*), bool_or(atspm_more) FROM temp.atspm_plan").fetchall()[0]
         self.more = bool(more) or groups > 1
         self.planned = [r[0] for r in self.cursor.execute("SELECT DeviceId FROM temp.atspm_devices").fetchall()]
+        if self.fresh and self.fresh_spec is not None:
+            if n:
+                self._make_fresh_state(ref, dev, stamp, bin_size)
+            else:
+                self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_fresh_state (TimeStamp TIMESTAMP, DeviceId {device_type},
+                                        EventId SMALLINT, Parameter SMALLINT, IsValid BOOLEAN)""")
         v_print(f"{n} devices with new events", self.verbose, 2)
         return None if n == 0 else (pd.Timestamp(lo), pd.Timestamp(hi))
+
+    def _scan_seen(self, ref, dev, stamp, start, end, floor, asked, new_days):
+        """temp.atspm_seen (DeviceId, a, z): each device's first and last event to read. run() scans once, in its first part; its
+        later parts reuse what it found (see make_plan)."""
+        # Each device's last event, looked for from its own position however old (and from start for devices with no state): one
+        # scan from the oldest position, which the TimeStamp zone maps prune to, up to an hour past end (an event at or after end is
+        # all a device needs to have reached end). A device found there with no state starts at its first event, however old.
+        since = ('' if floor is None else f" AND {stamp} >= TIMESTAMP '{floor}'") + f" AND {stamp} < TIMESTAMP '{end + pd.Timedelta(hours=1)}'"
+        self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_seen AS SELECT {dev} AS DeviceId, min({stamp})::TIMESTAMP AS a,
+            max({stamp})::TIMESTAMP AS z FROM {ref} WHERE {stamp} IS NOT NULL AND {dev} IS NOT NULL{since}{asked} GROUP BY 1""")
+        if start is None and floor is not None and not self.fresh:
+            # devices with no state start at their first event, however old: those seen above, and those with events in the new_days
+            # (max_days_old) before end that lie before the oldest position (a signal offline at the first run, its history late)
+            older = end - pd.Timedelta(days=new_days)
+            extra = '' if older >= floor else f"""UNION SELECT DISTINCT {dev} FROM {ref} WHERE {stamp} >= TIMESTAMP '{older}'
+                AND {stamp} < TIMESTAMP '{floor}' AND {dev} IS NOT NULL{asked}"""
+            self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_new AS SELECT * FROM (SELECT DeviceId FROM temp.atspm_seen {extra})
+                n WHERE NOT EXISTS (SELECT 1 FROM temp.atspm_positions p WHERE p.DeviceId = n.DeviceId)""")
+            if self.cursor.execute("SELECT count(*) FROM temp.atspm_new").fetchall()[0][0]:
+                self.cursor.execute("DELETE FROM temp.atspm_seen WHERE DeviceId IN (SELECT DeviceId FROM temp.atspm_new)")
+                self.cursor.execute(f"""INSERT INTO temp.atspm_seen SELECT {dev}, min({stamp})::TIMESTAMP, max({stamp})::TIMESTAMP FROM {ref}
+                    WHERE {stamp} IS NOT NULL AND {stamp} < TIMESTAMP '{end + pd.Timedelta(hours=1)}'
+                      AND {dev} IN (SELECT DeviceId FROM temp.atspm_new) GROUP BY 1""")
+
+    def _fresh_positions(self, ref, dev, stamp, bin_size, days):
+        """recalculate()'s first read of each device: from its lead-in before start (recalc['lo']), or earlier, from its fifth-last bin
+        with events (EventId <= 218, as has_data counts them) before start, so has_data remembers four whole bins with events as one
+        run would (the fifth holds the event a gap into the fourth runs from), however long the device was silent before start, up to
+        the days (max_days_old) a run keeps a signal. Looked for in widening spans: most devices are found in the first."""
+        b = f"INTERVAL '{int(bin_size)} minutes'"
+        lo, start = pd.Timestamp(self.recalc['lo']), pd.Timestamp(self.recalc['start'])
+        self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_fresh_lo AS
+            SELECT DeviceId, TIMESTAMP '{lo}' AS Lo, NULL::TIMESTAMP AS Earliest, false AS Found FROM {self.requested}""")
+        event = _quote_identifier(self.raw_found['EventId'])
+        spans = [lo - pd.Timedelta(minutes=5 * bin_size), start - pd.Timedelta(days=1), start - pd.Timedelta(days=days)]
+        for since in sorted({t for t in spans if t < start}, reverse=True):
+            if not self.cursor.execute("SELECT count(*) FROM temp.atspm_fresh_lo WHERE NOT Found").fetchall()[0][0]:
+                break
+            self.cursor.execute(f"""UPDATE temp.atspm_fresh_lo f SET Lo = least(f.Lo, c.Bin5), Earliest = c.First, Found = c.Bin5 IS NOT NULL
+                FROM (SELECT DeviceId, max(Bin) FILTER (WHERE K = 5) AS Bin5, min(Bin) AS First FROM (
+                        SELECT DeviceId, Bin, row_number() OVER (PARTITION BY DeviceId ORDER BY Bin DESC) AS K FROM (
+                            SELECT DISTINCT {dev} AS DeviceId, time_bucket({b}, {stamp}) AS Bin FROM {ref}
+                            WHERE {stamp} >= TIMESTAMP '{since}' AND {stamp} < TIMESTAMP '{start}' AND {event} <= 218
+                              AND {dev} IN (SELECT DeviceId FROM temp.atspm_fresh_lo WHERE NOT Found)))
+                      GROUP BY 1) c
+                WHERE c.DeviceId = f.DeviceId AND NOT f.Found""")
+        # fewer than five bins with events in the days: from the first of them
+        self.cursor.execute("UPDATE temp.atspm_fresh_lo SET Lo = least(Lo, Earliest) WHERE NOT Found AND Earliest IS NOT NULL")
+        self.cursor.execute("""CREATE OR REPLACE TEMP TABLE atspm_positions AS
+            SELECT f.DeviceId, f.Lo AS Position, p.Measures_Position, p.Health_Position
+            FROM temp.atspm_fresh_lo f LEFT JOIN temp.atspm_positions p ON p.DeviceId = f.DeviceId""")
 
     def convert_legacy_health_state(self):
         """A health_state written by atspm-detector before 2.2.0 holds one set of markers for all signals (rows with no DeviceId): each
@@ -455,55 +529,67 @@ class ConnMode:
         devices = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})" if self.devices_table else ''
         return self.cursor.sql(f"SELECT * FROM {self.target(table)}{devices}")
 
-    def fresh_state(self, raw, before, detector_days=None, coordination_days=None, ped_days=None, open_before=False):
-        """recalculate(): the state a read with no state starts from, as the runs that wrote the rows had it: each detector's last
-        actuation (956) in the detector_days before its read, for actuations' fill_in_missing, and each device's last pattern,
-        cycle length, actual cycle length and actual offset (931 to 934, from events 131, 132, 316 and 318) in the
-        coordination_days before it, for coordination_agg and phase_wait; and each ped input active in the ped_days before it, with its
-        last activity (945), its next bin at the read's start (944) and its last press (937), so ped goes on through its quiet bins and
-        counts its first press as it did. None: left out. open_before (a read that rebuilds the devices' state): with the rows of
-        their state from before the read still open (see open_before), so an interval that started before the lead-in is not lost.
-        '' when there is nothing."""
-        ref, dev, stamp = self._raw_columns(raw)
-        event, parameter = _quote_identifier(self.raw_found['EventId']), _quote_identifier(self.raw_found['Parameter'])
-        before = pd.Timestamp(before)
-        mine = f"AND {stamp} < TIMESTAMP '{before}' AND {dev} IN (SELECT DeviceId FROM {self.devices_table})"
-        parts = []
-        if detector_days is not None:
-            parts.append(f"""SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, 956::SMALLINT AS EventId, {parameter}::SMALLINT AS Parameter,
-                TRUE AS IsValid FROM {ref} WHERE {event} = 82 AND {stamp} >= TIMESTAMP '{before - pd.Timedelta(days=detector_days)}' {mine}
-                GROUP BY {dev}, {parameter}""")
-        if coordination_days is not None:
-            # as coordination_agg keeps them: the last value of each, by time and then the highest (a 0 too)
-            parts.append(f"""SELECT TimeStamp, DeviceId, EventId, Parameter, TRUE AS IsValid FROM (
-                SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId,
-                       (CASE {event} WHEN 131 THEN 931 WHEN 132 THEN 932 WHEN 316 THEN 933 ELSE 934 END)::SMALLINT AS EventId,
-                       arg_max({parameter}, ({stamp}, {parameter}))::SMALLINT AS Parameter
-                FROM {ref} WHERE {event} IN (131, 132, 316, 318) AND {stamp} >= TIMESTAMP '{before - pd.Timedelta(days=coordination_days)}' {mine}
-                GROUP BY {dev}, {event})""")
-        if ped_days is not None:
-            inputs = f"""SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, {parameter}::SMALLINT AS Parameter FROM {ref}
-                WHERE {event} IN (21, 67, 90) AND {stamp} >= TIMESTAMP '{before - pd.Timedelta(days=ped_days)}' {mine} GROUP BY {dev}, {parameter}"""
-            parts.append(f"""SELECT TimeStamp, DeviceId, 945::SMALLINT AS EventId, Parameter, TRUE AS IsValid FROM ({inputs})
-                UNION ALL SELECT TIMESTAMP '{before}', DeviceId, 944::SMALLINT, Parameter, TRUE FROM ({inputs})
-                UNION ALL SELECT max({stamp})::TIMESTAMP, {dev}, 937::SMALLINT, {parameter}::SMALLINT, TRUE FROM {ref}
-                WHERE {event} = 90 AND {stamp} >= TIMESTAMP '{before - pd.Timedelta(days=ped_days)}' {mine} GROUP BY {dev}, {parameter}""")
-        if open_before and self._exists('unmatched_events'):
-            parts.append(f"""SELECT TimeStamp, DeviceId, EventId, Parameter, IsValid FROM {self.target('unmatched_events')}
-                WHERE TimeStamp < TIMESTAMP '{before}' AND EventId NOT {STATE_EVENT_IDS}
-                AND DeviceId IN (SELECT DeviceId FROM {self.devices_table})""")
-        if not parts:
+    def fresh_state(self, detector_days=None, coordination_days=None, ped_days=None, open_before=False, marker=False):
+        """recalculate(): the state a read with no state starts from, as the runs that wrote the rows had it, each device's from before
+        its own read (its atspm_lo, see make_plan): each detector's last actuation (956) in the detector_days before, for actuations'
+        fill_in_missing; each device's last pattern, cycle length, actual cycle length and actual offset (931 to 934, from events 131,
+        132, 316 and 318) in the coordination_days before, for coordination_agg and phase_wait; each ped input active in the ped_days
+        before, with its last activity (945), its next bin at the read's start (944) and its last press (937), so ped goes on through
+        its quiet bins and counts its first press as it did; with open_before (a read that rebuilds the devices' state), the rows of
+        their state from before the read still open, so an interval that started before the lead-in is not lost; with marker
+        (timeline), the bin before the read as the last bin with data (935), so timeline's gap check starts where the device's read
+        does. None or False: left out. Made by make_plan, once the reads are known; '' when there is nothing."""
+        self.fresh_spec = dict(detector_days=detector_days, coordination_days=coordination_days, ped_days=ped_days,
+                               open_before=open_before and self._exists('unmatched_events'), marker=marker)
+        if not any(v not in (None, False) for v in self.fresh_spec.values()):
+            self.fresh_spec = None
             return ''
-        return TableSource('(' + ' UNION ALL '.join(parts) + ')', 'state before the read')
+        return TableSource('(SELECT * FROM temp.atspm_fresh_state)', 'state before the read')
 
-    def open_before(self, table, before):
-        """recalculate() rebuilding the devices' state: the rows of their state in this table from before the read (an interval or
-        cycle still open that started before the lead-in, which the read cannot see start), carried into the rebuilt state as one
-        run would have them; '' when there are none."""
+    def _make_fresh_state(self, ref, dev, stamp, bin_size):
+        """temp.atspm_fresh_state, from fresh_state's spec and the plan's reads."""
+        spec = self.fresh_spec
+        event, parameter = _quote_identifier(self.raw_found['EventId']), _quote_identifier(self.raw_found['Parameter'])
+        lo_min, lo_max = self.cursor.execute("SELECT min(atspm_lo), max(atspm_lo) FROM temp.atspm_plan").fetchall()[0]
+        parts = []
+
+        def before(days, events):
+            """The raw events of these ids of each planned device in the days before its read (the TimeStamp bounds for the zone maps)."""
+            a = pd.Timestamp(lo_min) - pd.Timedelta(days=days)
+            return f"""(SELECT r.* FROM {ref} r JOIN temp.atspm_plan p ON p.atspm_dev = r.{dev}
+                WHERE r.{event} IN ({events}) AND r.{stamp} >= TIMESTAMP '{a}' AND r.{stamp} < TIMESTAMP '{pd.Timestamp(lo_max)}'
+                  AND r.{stamp} >= p.atspm_lo - INTERVAL ({int(days * 1440)}) MINUTE AND r.{stamp} < p.atspm_lo)"""
+        if spec['detector_days'] is not None:
+            parts.append(f"""SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, 956::SMALLINT AS EventId, {parameter}::SMALLINT AS Parameter,
+                TRUE AS IsValid FROM {before(spec['detector_days'], '82')} GROUP BY {dev}, {parameter}""")
+        if spec['coordination_days'] is not None:
+            # as coordination_agg keeps them: the last value of each, by time and then the highest (a 0 too)
+            parts.append(f"""SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId,
+                       (CASE {event} WHEN 131 THEN 931 WHEN 132 THEN 932 WHEN 316 THEN 933 ELSE 934 END)::SMALLINT AS EventId,
+                       arg_max({parameter}, ({stamp}, {parameter}))::SMALLINT AS Parameter, TRUE AS IsValid
+                FROM {before(spec['coordination_days'], '131, 132, 316, 318')} GROUP BY {dev}, {event}""")
+        if spec['ped_days'] is not None:
+            ped = before(spec['ped_days'], '21, 67, 90')
+            inputs = f"SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, {parameter}::SMALLINT AS Parameter FROM {ped} GROUP BY {dev}, {parameter}"
+            parts.append(f"""SELECT TimeStamp, DeviceId, 945::SMALLINT AS EventId, Parameter, TRUE AS IsValid FROM ({inputs})
+                UNION ALL SELECT p.atspm_lo, i.DeviceId, 944::SMALLINT, i.Parameter, TRUE FROM ({inputs}) i JOIN temp.atspm_plan p ON p.atspm_dev = i.DeviceId
+                UNION ALL SELECT max({stamp})::TIMESTAMP, {dev}, 937::SMALLINT, {parameter}::SMALLINT, TRUE FROM {ped} WHERE {event} = 90
+                GROUP BY {dev}, {parameter}""")
+        if spec['open_before']:
+            parts.append(f"""SELECT s.TimeStamp, s.DeviceId, s.EventId, s.Parameter, s.IsValid FROM {self.target('unmatched_events')} s
+                JOIN temp.atspm_plan p ON p.atspm_dev = s.DeviceId WHERE s.TimeStamp < p.atspm_lo AND s.EventId NOT {STATE_EVENT_IDS}""")
+        if spec['marker']:
+            parts.append(f"""SELECT atspm_lo - INTERVAL '{int(bin_size)} minutes', atspm_dev, 935::SMALLINT, 0::SMALLINT, TRUE FROM temp.atspm_plan""")
+        self.cursor.execute("CREATE OR REPLACE TEMP TABLE atspm_fresh_state AS " + ' UNION ALL '.join(f'({q})' for q in parts))
+
+    def open_before(self, table):
+        """recalculate() rebuilding the devices' state: the rows of their state in this table from before each one's read (an interval
+        or cycle still open that started before the lead-in, which the read cannot see start), carried into the rebuilt state as one
+        run would have them; '' when there is no such table."""
         if not self._exists(table):
             return ''
-        return TableSource(f"""(SELECT * FROM {self.target(table)} WHERE TimeStamp < TIMESTAMP '{pd.Timestamp(before)}'
-            AND DeviceId IN (SELECT DeviceId FROM {self.devices_table}))""", f'{self.schema}.{table} before the read')
+        return TableSource(f"""(SELECT s.* FROM {self.target(table)} s JOIN temp.atspm_plan p ON p.atspm_dev = s.DeviceId
+            WHERE s.TimeStamp < p.atspm_lo)""", f'{self.schema}.{table} before the read')
 
     def health_through(self):
         """Each device's events are all in up to the end of its read (atspm_hi), for detector_health's complete_through."""
@@ -536,6 +622,23 @@ class ConnMode:
             for table in tables:
                 if not self._exists(table, schema):
                     self.cursor.execute(f"CREATE TABLE {self._quoted(schema, table)} AS SELECT * FROM {_quote_identifier(table)} LIMIT 0")
+
+    def create_progress(self, schema):
+        """The table of recalculations in progress in the devices' own schema (a chain's parts have one of their own), made before the
+        run's transaction (see create_missing)."""
+        self.cursor.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema_ref(schema)}")
+        self.cursor.execute(f"""CREATE TABLE IF NOT EXISTS {self._quoted(schema, PROGRESS_TABLE)} (DeviceId VARCHAR, Start TIMESTAMP, "End" TIMESTAMP,
+            Mode VARCHAR, LeadIn DOUBLE, LeadOut DOUBLE, MaxHours DOUBLE, Token VARCHAR)""")
+
+    def write_progress(self, record):
+        """recalculate(): this part's devices are being recalculated (record: token, start, end, mode, lead_in, lead_out, max_hours),
+        on the run's transaction, so the first rows it replaces and the record are committed together."""
+        target = self._quoted(record['schema'], PROGRESS_TABLE)
+        self.cursor.execute(f"""DELETE FROM {target} WHERE DeviceId IN (SELECT CAST(DeviceId AS VARCHAR) FROM {self.devices_table})""")
+        self.cursor.execute(f"""INSERT INTO {target} SELECT CAST(DeviceId AS VARCHAR), ?, ?, ?, ?, ?, ?, ? FROM {self.devices_table}""",
+                            [pd.Timestamp(record['start']).to_pydatetime(), pd.Timestamp(record['end']).to_pydatetime(), record['mode'],
+                             float(record['lead_in']), float(record['lead_out']),
+                             None if record['max_hours'] is None else float(record['max_hours']), record['token']])
 
     def append(self, table, state=False):
         """An output into its table of the output schema, by name and cast to the table's types (see the module docstring); state=True:
@@ -671,8 +774,10 @@ class ConnMode:
                 pass
             cursor.execute(f"USE {_quote_identifier(self.app_db)}")
             attached = {r[0] for r in cursor.execute("SELECT database_name FROM duckdb_databases()").fetchall()}
-            # atspm-detector's stores, should a failed detector_health run have left them
-            for name in (self.work_db, self.raw_store, 'health_store', 'health_check'):
+            # atspm-detector's live stores (fixed names), should this run's failed detector_health have left them; a store another
+            # run attached before this one began stays
+            live = {'health_store', 'health_check'} - getattr(self, 'attached_before', set())
+            for name in (self.work_db, self.raw_store, *sorted(live)):
                 if name in attached:
                     cursor.execute(f"DETACH {_quote_identifier(name)}")
         finally:

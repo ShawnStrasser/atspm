@@ -68,11 +68,21 @@ time_buckets AS (
     SELECT DISTINCT TimeStamp, DeviceId FROM has_data WHERE Score >= 0.5
 ),
 
+-- Every event sets the values from its time on, in a bin written or not (one mostly in a data gap is not written, but its plan
+-- change still holds after it), as the carried state has it across runs: so one run and runs cut anywhere give the same values.
+bins AS (
+    SELECT TimeStamp, DeviceId FROM time_buckets
+    UNION SELECT TimeStamp, DeviceId FROM pattern_agg
+    UNION SELECT TimeStamp, DeviceId FROM cycle_length_agg
+    UNION SELECT TimeStamp, DeviceId FROM actual_cycle_length_agg
+    UNION SELECT TimeStamp, DeviceId FROM actual_offset_agg
+),
+
 {% if coord_state_found %}
 -- For incremental runs: extract previous state from synthetic events in unmatched_previous
 -- Synthetic EventIds: 931=Pattern, 932=CycleLength, 933=ActualCycleLength, 934=ActualOffset
 min_timestamp AS (
-    SELECT MIN(TimeStamp) - INTERVAL '1 second' AS SentinelTimeStamp FROM time_buckets
+    SELECT MIN(TimeStamp) - INTERVAL '1 second' AS SentinelTimeStamp FROM bins
 ),
 
 previous_state_injected AS (
@@ -105,7 +115,7 @@ combined AS (
         cl.CycleLength,
         acl.ActualCycleLength,
         ao.ActualOffset
-    FROM time_buckets tb
+    FROM bins tb
     LEFT JOIN pattern_agg p ON tb.TimeStamp = p.TimeStamp AND tb.DeviceId = p.DeviceId
     LEFT JOIN cycle_length_agg cl ON tb.TimeStamp = cl.TimeStamp AND tb.DeviceId = cl.DeviceId
     LEFT JOIN actual_cycle_length_agg acl ON tb.TimeStamp = acl.TimeStamp AND tb.DeviceId = acl.DeviceId

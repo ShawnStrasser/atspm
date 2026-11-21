@@ -5,12 +5,14 @@ its own events pass a midnight (or complete_through or now says the day is over 
 previous day. What the next run needs is on the connection: health_state, health_rows and health_ped_history.
 With no state, one run over this run's raw_data: each signal judged at each midnight its events pass and at its own end. Every
 temporary table is dropped before save(), which writes every table it can see."""
+import os
+
 import pandas as pd
 
 from .data_loader import _quote_path, _strip_wrapping_quotes
 from .utils import v_print
 
-STORE = 'health_store'
+STORE = 'health_store'     # with a run's own tag: two runs on one database never share a store
 DETECTORS = 'health_detectors'
 DEFAULTS = {
     'detectors': None,              # DataFrame or path: DeviceId, Detector, phase, function, lanes [, p_*]
@@ -169,7 +171,7 @@ def _ped_history(conn, params, device_type):
     return True
 
 
-def _judge(H, conn, params, end, bin_size, ped_history):
+def _judge(H, conn, params, end, bin_size, ped_history, store):
     history = None
     if ped_history:     # the ped_history_days before the window
         lo = end - pd.Timedelta(days=params['horizon_days']) - pd.Timedelta(days=params['ped_history_days'])
@@ -177,7 +179,7 @@ def _judge(H, conn, params, end, bin_size, ped_history):
                          WHERE Input IS NOT NULL AND TimeStamp >= TIMESTAMP '{lo}'""")
         conn.execute(f"CREATE OR REPLACE TEMP VIEW {DETECTORS}_ped_logged AS SELECT DeviceId, TimeStamp FROM {DETECTORS}_ped WHERE Input IS NULL AND TimeStamp >= TIMESTAMP '{lo}'")
         history = (f'{DETECTORS}_ped_counts', f'{DETECTORS}_ped_logged')
-    return H.judge(conn, DETECTORS, store=STORE, end=end, options=params['options'], ped=params['ped'],
+    return H.judge(conn, DETECTORS, store=store, end=end, options=params['options'], ped=params['ped'],
                    ped_options=params['ped_options'], ped_assign=params['ped_assign'], workers=params['workers'],
                    outputs=('tables', 'bins'), bin_minutes=bin_size, ped_history=history)
 
@@ -189,12 +191,12 @@ def _output_tables(params, bins=None, findings=None):
         yield 'detector_health_findings', FINDINGS, findings
 
 
-def _update_to(H, conn, params, source, upto, after):
+def _update_to(H, conn, params, source, upto, after, store):
     """Add the source's rows before upto (from after on: the earlier ones went in before the verdict at after)."""
     if after is not None:
         conn.execute(f"CREATE OR REPLACE TEMP VIEW {DETECTORS}_rows AS SELECT * FROM {source} WHERE TimeStamp >= TIMESTAMP '{after}'")
         source = f'{DETECTORS}_rows'
-    return H.update(conn, source, DETECTORS, store=STORE, upto=upto, options=params['options'], ped=params['ped'])
+    return H.update(conn, source, DETECTORS, store=store, upto=upto, options=params['options'], ped=params['ped'])
 
 
 def _run_live(conn, params, bin_size, device_type, verbose):
@@ -245,6 +247,7 @@ def run_detector_health(conn, params, verbose=1, bin_size=15):
         v_print("detector_health: no raw data in this run", verbose)
         return
     bins, findings, judged = [], [], None
+    store = f'{STORE}_{os.urandom(6).hex()}'
     try:
         _register_detectors(conn, params['detectors'])
         ped_history = _ped_history(conn, params, device_type)
@@ -254,11 +257,11 @@ def run_detector_health(conn, params, verbose=1, bin_size=15):
             conn.execute(f"""CREATE OR REPLACE TEMP VIEW {DETECTORS}_raw AS SELECT * FROM raw_data
                              WHERE DeviceId IN (SELECT DeviceId::{device_type} FROM {DETECTORS}_devices_in)"""
                          + ('' if bound is None else f" AND TimeStamp < TIMESTAMP '{bound}'"))
-            H.attach_store(conn, None, name=STORE, horizon_days=params['horizon_days'], options=params['options'], ped=params['ped'])
+            H.attach_store(conn, None, name=store, horizon_days=params['horizon_days'], options=params['options'], ped=params['ped'])
             try:
-                got, found, at = _judge_group(H, conn, params, bin_size, times, end, verbose, ped_history)
+                got, found, at = _judge_group(H, conn, params, bin_size, times, end, verbose, ped_history, store)
             finally:
-                H.detach_store(conn, STORE)
+                H.detach_store(conn, store)
                 conn.execute(f"DROP VIEW IF EXISTS {DETECTORS}_raw")
                 conn.unregister(f'{DETECTORS}_devices_in')
             bins += got
@@ -278,28 +281,28 @@ def run_detector_health(conn, params, verbose=1, bin_size=15):
             conn.execute(f"DROP VIEW IF EXISTS {DETECTORS}_ped_in")
         except Exception:       # a frame given as ped_history
             conn.unregister(f'{DETECTORS}_ped_in')
-        if len(conn.execute("SELECT 1 FROM duckdb_databases() WHERE database_name = ?", [STORE]).fetchall()):
-            H.detach_store(conn, STORE)
+        if len(conn.execute("SELECT 1 FROM duckdb_databases() WHERE database_name = ?", [store]).fetchall()):
+            H.detach_store(conn, store)
 
 
-def _judge_group(H, conn, params, bin_size, times, end, verbose, ped_history):
+def _judge_group(H, conn, params, bin_size, times, end, verbose, ped_history, store):
     """The signals of one schedule: (their bins, the findings of their last judge, its time)."""
     source = f'{DETECTORS}_raw'
     bins, findings, judged, after = [], None, None, None
     for time in times:
-        stats = _update_to(H, conn, params, source, time, after)
+        stats = _update_to(H, conn, params, source, time, after, store)
         _log_held_back(stats, None, verbose)
         after = time
         if stats.through is not None and stats.through < time:
-            result = _judge(H, conn, params, time, bin_size, ped_history)
+            result = _judge(H, conn, params, time, bin_size, ped_history, store)
             bins, findings, judged = bins + [result.bins], result.findings, time
-    stats = _update_to(H, conn, params, source, end, after)
+    stats = _update_to(H, conn, params, source, end, after, store)
     _log_held_back(stats, end, verbose)
     if stats.through is None:
         return bins, findings, judged
     if stats.through >= end:    # the store is already past this run: its rows were late
         end = _next_quarter(stats.through)
     if judged != end:
-        result = _judge(H, conn, params, end, bin_size, ped_history)
+        result = _judge(H, conn, params, end, bin_size, ped_history, store)
         bins, findings, judged = bins + [result.bins], result.findings, end
     return bins, findings, judged

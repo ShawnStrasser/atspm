@@ -1,3 +1,5 @@
+import warnings
+
 import duckdb
 import time
 from .data_loader import load_data
@@ -354,6 +356,8 @@ class SignalDataProcessor:
     def __init__(self, **kwargs):
         """Initializes the SignalDataProcessor with the provided keyword arguments."""
         recalc = kwargs.pop('_recalc', None)     # recalculate()'s, see conn_mode.ConnMode
+        seen = kwargs.pop('_seen', None)         # run()'s later parts: what its first part found (see conn_mode.ConnMode.make_plan)
+        self._recalc_given = recalc
         _check_names(kwargs)
         self._settings = dict(kwargs)   # for run()'s next part when max_hours leaves more to read
         app = kwargs.pop('conn', None)
@@ -428,7 +432,7 @@ class SignalDataProcessor:
         ]
      
         if app is not None:
-            self._open_conn_mode(app, start, end, recalc)
+            self._open_conn_mode(app, start, end, recalc, seen)
         self._check_detector_config()
 
         # Check format of unmatched_event_settings
@@ -1172,11 +1176,11 @@ class SignalDataProcessor:
 
     # ---- conn mode (see conn_mode.py)
 
-    def _open_conn_mode(self, app, start, end, recalc=None):
+    def _open_conn_mode(self, app, start, end, recalc=None, seen=None):
         """The app's cursor in a database of the run's own, the app's tables to read, and the state found in the schema."""
         self.start, self.end = start, end
         mode = ConnMode(app, start, end, self.devices, self.schema, self.verbose, self.output_schema,
-                        output_names=set(AGGREGATION_PARAMS) | {'detector_health', 'detector_health_findings'}, recalc=recalc)
+                        output_names=set(AGGREGATION_PARAMS) | {'detector_health', 'detector_health_findings'}, recalc=recalc, seen=seen)
         self._conn_mode, self.conn = mode, mode.cursor
         self._closed = False
         try:
@@ -1192,20 +1196,18 @@ class SignalDataProcessor:
                 settings['split_fail_df_or_path'] = mode.state('sf_unmatched')
             actuations = next((a for a in getattr(self, 'aggregations', []) if a['name'] == 'actuations'), None)
             zeros = bool(actuations and actuations['params'].get('fill_in_missing'))
-            coordinated = bool(names & {'coordination_agg', 'phase_wait'})
             # a read that rebuilds the devices' state (reaching their position) keeps what is still open in it from before the read
             rebuild = bool(mode.fresh and recalc.get('state') and recalc.get('open_after') is not None)
             if mode.fresh:
                 # a recalculation starts with no state, but actuations' zeros need each detector's last actuation before it,
-                # coordination_agg and phase_wait the pattern and cycle length in force when it starts, and ped its inputs
+                # coordination_agg (and phase_wait through it) the pattern and cycle length in force when it starts, and ped its inputs
                 settings['df_or_path'] = mode.fresh_state(
-                    self.raw_data, recalc['lo'],
                     detector_days=actuations['params'].get('known_detectors_max_days_old', 2) if zeros else None,
-                    coordination_days=settings['max_days_old'] if coordinated else None,
+                    coordination_days=settings['max_days_old'] if 'coordination_agg' in names else None,
                     ped_days=settings['max_days_old'] if 'ped' in names else None,
-                    open_before=rebuild)
+                    open_before=rebuild, marker='timeline' in names)
                 if rebuild and 'split_failures' in names:
-                    settings['split_fail_df_or_path'] = mode.open_before('sf_unmatched', recalc['lo'])
+                    settings['split_fail_df_or_path'] = mode.open_before('sf_unmatched')
             self.unmatched_event_settings = settings
             for agg in getattr(self, 'aggregations', []):
                 if agg['name'] == 'detector_health' and recalc is not None and recalc.get('judge'):
@@ -1251,6 +1253,9 @@ class SignalDataProcessor:
         if recalc is not None and not recalc['state']:     # a period inside the history: the state stays as it is
             state, tables = [], [t for t in tables if t not in CONN_STATE_TABLES and t not in (HISTORY_TABLE, PED_HISTORY_TABLE)]
         mode.create_missing(state, outputs)
+        record = None if recalc is None else recalc.get('record')
+        if record is not None:
+            mode.create_progress(record['schema'])
         mode.dropped = {}
         if recalc is not None:
             mode.recalc_keep_window(outputs)
@@ -1268,6 +1273,8 @@ class SignalDataProcessor:
             for table in outputs:
                 mode.append(table)
             self._write_state(tables)
+            if record is not None:
+                mode.write_progress(record)
             self.conn.execute("COMMIT")
         except Exception:
             self.conn.execute("ROLLBACK")
@@ -1330,6 +1337,8 @@ class SignalDataProcessor:
             self.close()
             raise ValueError(f"max_parts must be a whole number of parts, 1 or more, not {max_parts!r}")
         part, parts, dropped = self, 0, {}
+        if self._conn_mode is not None and self._recalc_given is None and not self.to_sql:
+            self._finish_recalculations()
         if self._closed and self._conn_mode is not None:        # run() again after max_parts: the next part goes on from the state the last one committed
             part = SignalDataProcessor(**self._settings)
         while True:
@@ -1342,7 +1351,21 @@ class SignalDataProcessor:
             self.dropped_rows, self.more = dropped, bool(more)
             if not more or (max_parts is not None and parts >= max_parts):
                 return self.more if self._conn_mode is not None else None
-            part = SignalDataProcessor(**self._settings)
+            seen = part._conn_mode.seen_found if part._conn_mode is not None else None
+            part = SignalDataProcessor(**self._settings, _seen=seen)
+
+    def _finish_recalculations(self):
+        """conn mode: a recalculation of this run's devices that was cut short (an error, a shutdown) is done again first, as
+        recalculate() would have done it, so the run goes on from its state. One that fails leaves its devices waiting (make_plan
+        skips them), and the others run: the error is warned of and kept in self.recalculation_error."""
+        from .recalculate import resume
+        self.recalculation_error = None
+        settings = {k: v for k, v in self._settings.items() if k not in ('conn', 'start', 'end', 'devices', 'max_hours')}
+        try:
+            resume(self._settings['conn'], self._settings.get('devices'), **settings)
+        except Exception as error:     # the others still run; these wait for the next run
+            self.recalculation_error = error
+            warnings.warn(f"A recalculation cut short could not be finished, so its devices wait: {error!r}", RuntimeWarning, stacklevel=3)
 
     def _run_once(self):
         try:
