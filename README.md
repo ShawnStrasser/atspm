@@ -103,10 +103,12 @@ params = {
 
     # --- Or run on your app's DuckDB connection (see Running on your app's DuckDB connection) ---
     # 'conn': app_connection,               # raw_data and detector_config found in its tables; outputs and state go to tables there
-    # 'start': '2026-11-19 08:00',          # with conn: the window, start <= TimeStamp < end, on bin boundaries
-    # 'end': '2026-11-19 08:15',
+    # 'end': '2026-11-19 08:15',            # with conn: each device's events are read from its own position up to before end, on a bin boundary
+    # 'start': None,                        # with conn: where a device with no state starts (None: its first event), on a bin boundary
     # 'devices': None,                      # with conn: every device, or a list of DeviceIds
-    # 'schema': 'atspm',                    # with conn: the schema for outputs and state
+    # 'schema': 'atspm',                    # with conn: the schema for the state (and the outputs, unless output_schema)
+    # 'output_schema': None,                # with conn: the schema for the outputs, e.g. 'main' to add to your own tables
+    # 'max_hours': None,                    # with conn: the most hours a device reads per part; run() goes on part by part
 
     # --- Performance Measures (Aggregations) ---
     'aggregations': [
@@ -227,9 +229,11 @@ from atspm import SignalDataProcessor
 app = duckdb.connect('app.duckdb')
 SignalDataProcessor(
     conn=app,
-    start='2026-11-19 08:00', end='2026-11-19 08:15',  # events start <= TimeStamp < end, on bin boundaries
+    end='2026-11-19 08:15',       # each device goes on from its own position up to before end, on a bin boundary
     devices=None,                 # every device, or a list of DeviceIds
-    schema='atspm',               # where the results and state go (the default)
+    schema='atspm',               # where the state goes (the default), and the results unless output_schema
+    output_schema=None,           # e.g. 'main': results added to your own tables there
+    max_hours=24,                 # a long catch-up in parts of at most 24 hours a device, each committed on its own
     bin_size=15,
     remove_incomplete=True,
     controller_type='maxtime',
@@ -237,15 +241,16 @@ SignalDataProcessor(
 ).run()
 ```
 - **Inputs:** with `raw_data` and `detector_config` left out, it uses the table or view named `raw_data` or `detector_config` if one has the columns, else the only one that has them (raw events: `TimeStamp`, `DeviceId`, `EventId`, `Parameter`; config: `DeviceId`, `Phase`, `Parameter`, `Function`). If several fit, it raises and names them: pass `raw_data='my_events'` or `detector_config='main.my_config'`. A DataFrame or a file path still works.
-- **Outputs:** each table is added to `schema.<table>`, made the first time with the same columns and types as the DataFrame mode.
-- **State:** `unmatched_events`, `sf_unmatched` and `detector_health`'s `health_state` live in the schema. No state table means a first run. Each run replaces only its own devices' rows. `detector_health`'s `health_rows` are kept there too, for the runs `health_state` lists. Rerunning a window already run raises `raw_data is older than the state`. `unmatched_event_settings` takes only `max_days_old` (default 14).
-- **All or nothing:** a run adds its outputs and replaces its state in one transaction, so a run that fails writes nothing and can simply be run again.
+- **Each device on its own:** a device's position is the end of the last bin its state holds (`atspm.positions(app)` lists them). A run reads each device's events from its position up to the last bin its own events reach (its last event a second on, floored to the bin), never at or after `end`. A device that reports late goes on from where it was at a later run, with nothing skipped, and a silent one waits: nothing but its own events moves it on, and a clock running ahead is read only up to `end`. A device with no state starts at `start`, or at its first event. Devices with nothing new are not touched. A run's devices are read in parts by the bin their reads end at, so every device of a part has its events up to the bin its results stop at. Without `start`, a run looks for each device's last event in the 7 days before `end`.
+- **Outputs:** each table is added to `schema.<table>`, or `output_schema.<table>`, made the first time with the same columns and types as the DataFrame mode. Into a table of yours: rows go in by column name, cast to your column types; a float NaN goes in as NULL; a row with NULL in a NOT NULL column is left out, printed and counted in `processor.dropped_rows`; output columns your table lacks are left out and named, and your table is never altered. A NOT NULL column with no default that `atspm` does not write raises before anything is written. Give an aggregation run only as another's input `'keep': False` (for example `arrival_on_green` for `platoon_ratio`) and its table is not written.
+- **State:** `unmatched_events`, `sf_unmatched` and `detector_health`'s `health_state` live in the schema. No state table means a first run. Each run replaces only its own devices' rows. `detector_health`'s `health_rows` are kept there too, for the runs `health_state` lists for each signal, and its `health_ped_history` for `horizon_days + ped_history_days + 1` days. A window a device has passed has nothing new for it, so running it again writes nothing. `unmatched_event_settings` takes only `max_days_old` (default 14).
+- **Events added later:** events inserted before a device's position are not read by later runs. Work that period out again with `atspm.recalculate(app, devices, start, end, aggregations=...)` (see [docs/APP_INTEGRATION.md](docs/APP_INTEGRATION.md)), as after a detector config change.
+- **All or nothing:** a run (each part, with `max_hours`) adds its outputs and replaces its state in one transaction, so a run that fails writes nothing and can simply be run again.
 - **Your connection is left as it was:** the run works in an in-memory database of its own on a cursor of your connection, and detaches it at the end. Your tables, settings and default database are untouched, and your connection stays open.
 - **Limits:**
   - Run one `atspm` run at a time per database.
   - Keep one `aggregations` list per schema: a run raises if the state holds rows of a measure it does not run.
-  - `detector_health` runs over all devices, so leave `devices` out when it is in the list.
-  - Set `end` behind your ingest lag: an event that arrives after its window has run is not read.
+  - Events inserted before a device's position need `recalculate()`.
 
 ### Visualization Options
 The data produced by `atspm` can be visualized using Power BI, Plotly, or other platforms. For example, see the [Oregon DOT ATSPM Dashboard](https://app.powerbigov.us/view?r=eyJrIjoiNzhmNTUzNDItMzkzNi00YzZhLTkyYWQtYzM1OGExMDk3Zjk1IiwidCI6IjI4YjBkMDEzLTQ2YmMtNGE2NC04ZDg2LTFjOGEzMWNmNTkwZCJ9).
@@ -455,26 +460,31 @@ The spring change skips an hour and repeats none, so nothing is needed then. `to
     'ped_assign': False,                 # ped movement model (onnxruntime)
     'options': None, 'ped_options': None,  # atspm-detector vehicle and ped overrides
     'workers': 4,                        # processes for the whole-day check
-    'clock_ahead_minutes': 60,           # see below
+    'clock_ahead_minutes': 60,           # with now: see Clocks below
+    'now': None,                         # the time now on the controllers' clock; None: each signal's stamps are believed
+    'complete_through': None,            # a time, or a table (DeviceId, Through): each signal's events are all in up to then
+    'ped_history': 'C:/atspm/ped',       # folder or glob of saved health_ped_history, or a function giving one
+    'ped_history_days': 28,              # days of ped press counts a whole-day check reads before its window (0: none)
 }}
 ```
 
 `judge`, `store` and `restart_old_store` are gone and raise an error naming the replacement.
 
-- **Every run**: each 15-minute bin the run reaches gets its rows from the checks that can answer at once: vehicle stuck on, too-fast actuations, too many for the traffic, ped stuck on and ped long hold. A bin reached only by fewer than 1 in 10 of the run's signals waits, and the next run writes it too.
-- **First run past midnight**: it also runs the whole-day check over the last `horizon_days` and writes what that check finds in the previous day, and only there, as new rows with past `TimeStamp`s. Read the table by `TimeStamp`, not by file. No bin, detector and label is written twice. A fault that began earlier shows from the start of the previous day.
-- **Midnight comes from the event stamps**, never a machine clock: it is past when 9 in 10 of the signals heard from in the day before it are past it, using this run's and the state's last events, or once the run is `clock_ahead_minutes` past it. Until then the run stops at midnight: its later events stay in the state and its later bins wait, for up to `clock_ahead_minutes`. A signal later than that can lose that day's whole-day rows.
-- **First runs**: pass `state: ''`. Nothing is written until the first whole-day check, at the first midnight after a complete day, as the limits come from that check.
-- **Carrying the tables**: each run makes `health_state` and `health_rows` on `processor.conn`, as with `unmatched_events`. Load `health_state` back every run. Only append `health_rows`, one file per run, and pass their folder as `history`. With paths in `state` and `history`, `save()` writes them there, in this order: `detector_health`, `health_rows`, `health_state` last, replacing it in one step. On a first run with `state: ''` the state goes to `output_dir` like any table. Only rows of runs the state lists count, so retry a failed run from the last saved state, and de-duplicate output on `TimeStamp`, `DeviceId`, `DetectorType`, `Detector` and `Label`. A run the state lists whose rows are missing from `history` raises before the check, as the check would write rows that can never be fixed. Delete rows older than `horizon_days + 1` days.
+- **Each signal on its own**: detector health is tracked per signal, like the measures. Nothing a signal gets depends on another signal, on how the runs are cut, or on which signals share a run (`atspm-detector` 2.2.0).
+- **Every run**: each 15-minute bin a signal's own events reach (its last event within a second of the bin's end), or that `complete_through` closes, gets its rows from the checks that can answer at once: vehicle stuck on, too many for the traffic, ped stuck on and ped long hold. Its events after its last bin wait in the state, so a signal that reports late gets, when its events arrive, the rows it would have had on time. A bin with none of a signal's events gets no row.
+- **Whole-day check**: at the first run a signal's own events pass midnight, or once the caller says that day is over for it (`complete_through` at or past it, or `now` at least `clock_ahead_minutes` past it), it runs the check over that signal's last `horizon_days` and writes what it finds in the previous day, and only there, as new rows with past `TimeStamp`s. Read the table by `TimeStamp`, not by file. No bin, detector and label is written twice. A fault that began earlier shows from the start of the previous day. A signal with none of its data in the check's window is skipped. With conn, each signal's events are read up to the last bin they reach, so `complete_through` is that and `now` is not set: a silent signal waits.
+- **First runs**: pass `state: ''`. Nothing is written for a signal until its first whole-day check, at the first midnight after a complete day of its own, as the limits come from that check.
+- **Ped history**: the ped sudden stop against the button's own weeks (`ped_options={'stop_history': True}`) reads 28 days of press counts before the window. Each run makes `health_ped_history` (per signal, input and 15 minutes: `Presses`; a row with no `Input` for each 15 minutes the signal logged anything), about 0.4 kB of parquet per signal-day. Append it to the `ped_history` folder (with a path, `save()` writes one file per run there) and delete rows older than `horizon_days + ped_history_days + 1` days. A retried run's rows count once.
+- **Carrying the tables**: each run makes `health_state` and `health_rows` on `processor.conn`, as with `unmatched_events`. Load `health_state` back every run. Only append `health_rows`, one file per run, and pass their folder as `history`. With paths in `state` and `history`, `save()` writes them there, in this order: `detector_health`, `health_rows`, `health_state` last, replacing it in one step. On a first run with `state: ''` the state goes to `output_dir` like any table. Only rows of runs the state lists for their signal count, so retry a failed run from the last saved state, and de-duplicate output on `TimeStamp`, `DeviceId`, `DetectorType`, `Detector` and `Label`. A run the state lists whose rows are missing from `history` raises before the check, as the check would write rows that can never be fixed. Delete rows older than `horizon_days + 1` days.
 - **Types and sizes**: both tables go through parquet or CSV, read back in their listed types. Cut events on the quarter hour by stamp: statewide (1,134 signals) the state is then 0.6 MB of parquet or 16 MB of CSV, where a cut 5 s before the quarter hour gives 15 MB or 299 MB. Keep `health_rows` in parquet: 3 days statewide are 428 MB there, and would not fit in memory as a DataFrame. With plain `pd.read_csv`, pass `dtype={'DeviceId': str}` for ids of digits. An empty run writes no rows, in all columns, and leaves the state as it is. A state from an `atspm-detector` that changed what the rows mean raises; pass `''` to start again and delete the old rows.
 - **Cost, statewide, measured**: an ordinary run took about 5 s and 1.5 GB at 3.63 M events. The midnight run took 530 to 670 s and 2.9 GB with 1 worker, and about 280 s and 6.5 GB in total with 4 workers, past a 4 GB limit on the main process.
 - **Equal to one big run**: the same events cut into any runs, each in its own process carrying only these tables, give the same rows. With `state: None` one run over this `raw_data` is judged at each midnight and at its end, and writes no `health_state` or `health_rows`. A state needs `bin_size` 15.
 - **Stuck past the window**: a button or detector a check rated stuck ON keeps its bins for as long as it stays ON, however long, as the open ON stays in the state. While its signal logs nothing (a button: while its phase walks nothing) it has no rows, as nothing is known of it then, and they start again if it is still ON. A run with no state knows nothing before its `raw_data`.
 - **Reading the bins**: sum `Score` per detector over the period and divide by 4 for 15-minute bins: that is the hours of complete failure in the period, whatever its length. Do not average: 3 hours of total failure averages 0.125 over a day, 0.042 over 3 days and 0.018 over 7. Good is no hours, Suspect under 1 hour, Bad 1 hour or more, the same for any period. Borderline findings have no rows, so they read Good. A `Score` left empty means not enough data, not a problem.
 - **Detectors**: pass `predict()`'s answers from `atspm-detector` where you can. Without them `detector_config` is used, which holds the agency's settings rather than what the detectors are found to do: `Function` is taken as named, with `Stopbar Count` read as `Count`, every detector counts as one lane, and a detector with several rows takes its lowest phase.
-- **Clocks**: with a state, a run reaches where 1 in 10 of its signals have an event later, so a few clocks running ahead move nothing, and events more than `clock_ahead_minutes` past that are left out. With `state: None`, only rows stamped before the end of the run's last 15-minute bin are processed, a signal more than `clock_ahead_minutes` past the typical signal's last event does not move that time, and rows left out this way are printed per signal at `verbose=1`. That log is the only sign of them: such a signal otherwise just looks quiet in the results.
+- **Clocks**: with `now`, events stamped at or after `now + clock_ahead_minutes` are left out and printed per signal at `verbose=1`, so a clock running ahead moves nothing. Without it each signal's stamps are believed, and a wrong clock moves only its own signal. With `state: None` each signal is judged at each midnight its own events pass and at its own end.
 
-`to_sql=True` is not supported, and `remove_incomplete` does not apply. The `traffic-anomaly` parameters (`data`, `device_groups`, `decompose_params`, `anomaly_params`, `return_last_n_days`) were removed in 3.0.0 and raise an error.
+`to_sql=True` is not supported, and `remove_incomplete` does not apply (a run of `detector_health` alone ignores it). The `traffic-anomaly` parameters (`data`, `device_groups`, `decompose_params`, `anomaly_params`, `return_last_n_days`) were removed in 3.0.0 and raise an error.
 
 ### Timeline events (non-binned)
 

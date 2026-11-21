@@ -1,9 +1,10 @@
-"""The detector_health aggregation: atspm-detector's vehicle and ped health in time bins.
+"""The detector_health aggregation: atspm-detector's vehicle and ped health in time bins, each signal on its own.
 
-With state given, a run every 15 minutes writes its own bins, and the first run past a midnight also runs the whole-day check and
-writes what it finds in the previous day. What the next run needs is two tables on the connection, health_state and health_rows.
-With no state, one run over this run's raw_data, judged at each midnight and at its end. Every temporary table is dropped before
-save(), which writes every table it can see."""
+With state given, each signal's bins are written by the run its own events reach them, and its whole-day check runs at the first run
+its own events pass a midnight (or complete_through or now says the day is over for it); the check writes what it finds in the
+previous day. What the next run needs is on the connection: health_state, health_rows and health_ped_history.
+With no state, one run over this run's raw_data: each signal judged at each midnight its events pass and at its own end. Every
+temporary table is dropped before save(), which writes every table it can see."""
 import pandas as pd
 
 from .data_loader import _quote_path, _strip_wrapping_quotes
@@ -23,7 +24,11 @@ DEFAULTS = {
     'options': None,                # atspm-detector vehicle health overrides
     'ped_options': None,            # atspm-detector ped health overrides
     'workers': 4,
-    'clock_ahead_minutes': 60,      # a signal this far past the typical signal's last event has a wrong clock; also the longest a whole-day check waits
+    'clock_ahead_minutes': 60,      # with now: events this far past now are a clock running ahead; a midnight this far behind now is over for every signal
+    'now': None,                    # the time now on the controllers' clock; with conn: end
+    'complete_through': None,       # a time, or a table (DeviceId, Through): each signal's events are all in up to then; with conn: end
+    'ped_history': None,            # folder or glob of saved health_ped_history, or a function giving one: the ped sudden stop's press counts
+    'ped_history_days': 28,         # days of ped press counts read before a whole-day check's window (0: none)
 }
 REPLACED = {
     'judge': "the whole-day check now comes by itself at the first run past midnight, and every run writes its own bins: leave it out",
@@ -53,6 +58,8 @@ def detector_health_params(params):
         raise ValueError("detector_health: a state needs history, the folder of saved health_rows")
     if not isinstance(full['clock_ahead_minutes'], int) or full['clock_ahead_minutes'] < 0:
         raise ValueError("detector_health clock_ahead_minutes must be a whole number of minutes, 0 or more")
+    if not isinstance(full['ped_history_days'], int) or full['ped_history_days'] < 0:
+        raise ValueError("detector_health ped_history_days must be a whole number of days, 0 or more")
     return full
 
 
@@ -95,45 +102,44 @@ def _register_detectors(conn, detectors):
         raise ValueError(f"detector_health detectors table is missing columns {missing}")
 
 
-def _covered_until(conn, clock_ahead_minutes):
-    """The end of the run's last 15-minute bin (None for an empty run). Signals more than clock_ahead_minutes past the
-    typical signal's last event do not count: one wrong clock must not move the time the whole store works to."""
-    last = conn.execute(f"""
-        WITH last AS (SELECT DeviceId, max(TimeStamp) AS t FROM raw_data GROUP BY DeviceId)
-        SELECT max(t) FROM last
-        WHERE t <= (SELECT quantile_disc(t, 0.5) FROM last) + INTERVAL ({clock_ahead_minutes}) MINUTE
-    """).fetchall()[0][0]
-    return None if last is None else _next_quarter(pd.Timestamp(last))
-
-
 def _next_quarter(t):
     return t.floor('15min') + pd.Timedelta(minutes=15)
 
 
-def _typical_events(conn):
-    """The typical signal's first and last event of the run, as one wrong clock must not move them."""
-    first, last = conn.execute("""
-        SELECT quantile_disc(a, 0.5), quantile_disc(z, 0.5)
-        FROM (SELECT min(TimeStamp) AS a, max(TimeStamp) AS z FROM raw_data GROUP BY DeviceId)
-    """).fetchall()[0]
-    return pd.Timestamp(first), pd.Timestamp(last)
+def _bound(params):
+    """Events stamped at or after this are a clock running ahead (None without now)."""
+    return None if params['now'] is None else pd.Timestamp(params['now']) + pd.Timedelta(minutes=params['clock_ahead_minutes'])
 
 
 def _verdict_times(first_event, last_event):
-    """The midnights this run reaches: as for the bins of the other aggregations, a run whose last event is within a second of one
-    reached it."""
+    """The midnights a signal's events reach: as for the bins of the other aggregations, events within a second of one reached it."""
     day = pd.Timedelta(days=1)
     return list(pd.date_range(first_event.floor(day) + day, last_event + pd.Timedelta(seconds=1), freq=day))
 
 
+def _schedules(conn, bound):
+    """The signals by schedule, each signal's own: its midnights and the end of its last 15-minute bin."""
+    where = '' if bound is None else f" WHERE TimeStamp < TIMESTAMP '{bound}'"
+    groups = {}
+    for device, first, last in conn.execute(f"SELECT DeviceId, min(TimeStamp), max(TimeStamp) FROM raw_data{where} GROUP BY 1 ORDER BY 1").fetchall():
+        first, last = pd.Timestamp(first), pd.Timestamp(last)
+        groups.setdefault((tuple(_verdict_times(first, last)), _next_quarter(last)), []).append(device)
+    return groups
+
+
 def _log_held_back(stats, upto, verbose):
-    """These counts are the only sign of a clock running ahead, a wrong clock or the repeated hour of a clock change.
-    upto None: a later part of the same run takes the rows held back."""
+    """These counts are the only sign of a wrong clock. upto None: a later part of the same run takes the rows held back."""
     for what, rows in (('stamped at or after ' + str(upto), stats.events_after_upto if upto is not None else {}),
                        ('with an impossible or long-past time', stats.events_bad_stamp),
                        ('at or before what the store already holds', stats.events_late)):
         for device, n in rows.items():
             v_print(f"detector_health: signal {device}: {n} events {what}, not processed", verbose)
+
+
+def _log_ahead(held, bound, verbose):
+    """Events left out as stamped at or after now + clock_ahead_minutes: a clock running ahead."""
+    for device, n in sorted(held.items(), key=lambda x: str(x[0])):
+        v_print(f"detector_health: signal {device}: {n} events stamped at or after {bound}, not processed", verbose)
 
 
 def _write_table(conn, name, columns, frame, end, device_type):
@@ -150,10 +156,30 @@ def _write_table(conn, name, columns, frame, end, device_type):
     conn.unregister(f'{name}_input')
 
 
-def _judge(H, conn, params, end, bin_size):
+def _ped_history(conn, params, device_type):
+    """The saved ped history for a run with no state, each key once (a retried run's rows count once); False without one."""
+    if not params['ped'] or not params['ped_history_days'] or params['ped_history'] is None:
+        return False
+    from atspm_detector import live
+    src = live._source(conn, params['ped_history'], f'{DETECTORS}_ped_in')
+    if src is None:
+        return False
+    conn.execute(f"""CREATE OR REPLACE TEMP TABLE {DETECTORS}_ped AS SELECT TimeStamp::TIMESTAMP AS TimeStamp, DeviceId::{device_type} AS DeviceId,
+                     Input::INTEGER AS Input, max(Presses::INTEGER) AS Presses FROM {src} GROUP BY ALL""")
+    return True
+
+
+def _judge(H, conn, params, end, bin_size, ped_history):
+    history = None
+    if ped_history:     # the ped_history_days before the window
+        lo = end - pd.Timedelta(days=params['horizon_days']) - pd.Timedelta(days=params['ped_history_days'])
+        conn.execute(f"""CREATE OR REPLACE TEMP VIEW {DETECTORS}_ped_counts AS SELECT DeviceId, Input, TimeStamp, Presses AS presses FROM {DETECTORS}_ped
+                         WHERE Input IS NOT NULL AND TimeStamp >= TIMESTAMP '{lo}'""")
+        conn.execute(f"CREATE OR REPLACE TEMP VIEW {DETECTORS}_ped_logged AS SELECT DeviceId, TimeStamp FROM {DETECTORS}_ped WHERE Input IS NULL AND TimeStamp >= TIMESTAMP '{lo}'")
+        history = (f'{DETECTORS}_ped_counts', f'{DETECTORS}_ped_logged')
     return H.judge(conn, DETECTORS, store=STORE, end=end, options=params['options'], ped=params['ped'],
                    ped_options=params['ped_options'], ped_assign=params['ped_assign'], workers=params['workers'],
-                   outputs=('tables', 'bins'), bin_minutes=bin_size)
+                   outputs=('tables', 'bins'), bin_minutes=bin_size, ped_history=history)
 
 
 def _output_tables(params, bins=None, findings=None):
@@ -163,80 +189,117 @@ def _output_tables(params, bins=None, findings=None):
         yield 'detector_health_findings', FINDINGS, findings
 
 
-def _update_to(H, conn, params, upto, after):
-    """Add raw_data's rows before upto (from after on: the earlier ones went in before the verdict at after)."""
-    if after is None:
-        source = 'raw_data'
-    else:
+def _update_to(H, conn, params, source, upto, after):
+    """Add the source's rows before upto (from after on: the earlier ones went in before the verdict at after)."""
+    if after is not None:
+        conn.execute(f"CREATE OR REPLACE TEMP VIEW {DETECTORS}_rows AS SELECT * FROM {source} WHERE TimeStamp >= TIMESTAMP '{after}'")
         source = f'{DETECTORS}_rows'
-        conn.execute(f"CREATE OR REPLACE TEMP VIEW {source} AS SELECT * FROM raw_data WHERE TimeStamp >= TIMESTAMP '{after}'")
     return H.update(conn, source, DETECTORS, store=STORE, upto=upto, options=params['options'], ped=params['ped'])
 
 
-def _run_live(conn, params, bin_size, device_type):
-    """A run with state as tables: detector_health, health_state, health_rows, and detector_health_findings at a whole-day check when asked."""
+def _run_live(conn, params, bin_size, device_type, verbose):
+    """A run with state as tables: detector_health, health_state, health_rows, health_ped_history, and detector_health_findings at a
+    whole-day check when asked."""
     if bin_size != 15:
         raise ValueError(f"detector_health with a state writes 15-minute bins; this run has bin_size {bin_size}")
     from atspm_detector import live
-    found, checked = None, None
-    if conn.execute("SELECT count(*) FROM raw_data").fetchall()[0][0] == 0:     # the state stays as it is, and the run writes no rows
-        live.empty_run(conn, params['state'])
-    else:
+    result = None
+    empty = conn.execute("SELECT count(*) FROM raw_data").fetchall()[0][0] == 0
+    if empty and ((isinstance(params['state'], str) and params['state'] == '') or (params['now'] is None and params['complete_through'] is None)):
+        live.empty_run(conn, params['state'])       # the state stays as it is, and the run writes no rows
+    else:       # with no events, now or complete_through may still close a midnight of a signal in the state
         try:
             _register_detectors(conn, params['detectors'])
             temp = conn.execute("SELECT current_setting('temp_directory')").fetchall()[0][0]
-            found, checked = live.live_run(conn, 'raw_data', DETECTORS, state=params['state'], history=params['history'], horizon_days=params['horizon_days'],
-                                           ped=params['ped'], options=params['options'], ped_options=params['ped_options'], ped_assign=params['ped_assign'],
-                                           workers=params['workers'], clock_ahead_minutes=params['clock_ahead_minutes'], temp_dir=temp or None)
+            result = live.live_run(conn, 'raw_data', DETECTORS, state=params['state'], history=params['history'], ped_history=params['ped_history'],
+                                   horizon_days=params['horizon_days'], ped=params['ped'], options=params['options'], ped_options=params['ped_options'],
+                                   ped_assign=params['ped_assign'], workers=params['workers'], clock_ahead_minutes=params['clock_ahead_minutes'],
+                                   now=params['now'], complete_through=params['complete_through'], ped_history_days=params['ped_history_days'],
+                                   temp_dir=temp or None)
+            _log_ahead(result.held_back, _bound(params), verbose)
         finally:
             conn.execute(f"DROP TABLE IF EXISTS {DETECTORS}")
-    for name, table in (('detector_health', 'hl_final'), ('health_state', 'hl_state'), ('health_rows', 'hl_rows')):
+    for name, table in (('detector_health', 'hl_final'), ('health_state', 'hl_state'), ('health_rows', 'hl_rows'), ('health_ped_history', 'hl_ped')):
         conn.execute(f"CREATE OR REPLACE TABLE {name} AS SELECT * FROM {table}")
         conn.execute(f"DROP TABLE {table}")
-    if params['findings'] and checked is not None:
-        _write_table(conn, 'detector_health_findings', FINDINGS, found, checked, device_type)
+    if params['findings'] and result is not None and result.checked is not None:
+        _write_table(conn, 'detector_health_findings', FINDINGS, result.findings, result.checked, device_type)
 
 
 def run_detector_health(conn, params, verbose=1, bin_size=15):
-    """With a state: _run_live. With none: judge this run's raw_data at each midnight and at its end, and write detector_health and,
-    when its findings param is True, detector_health_findings."""
+    """With a state: _run_live. With none: judge each signal of this run's raw_data at each midnight its events pass and at its own end,
+    and write detector_health and, when its findings param is True, detector_health_findings."""
     H = _load_package()
     if not _has_table(conn, 'raw_data'):
         raise ValueError("detector_health reads raw_data: give raw_data and call load() first")
     device_type = next(r[1] for r in conn.execute("DESCRIBE SELECT DeviceId FROM raw_data").fetchall())
     if params['state'] is not None:
-        return _run_live(conn, params, bin_size, device_type)
-    end = _covered_until(conn, params['clock_ahead_minutes'])
-    if end is None:                 # nothing to add, and a new store would take its DeviceId type from no data
+        return _run_live(conn, params, bin_size, device_type, verbose)
+    bound = _bound(params)
+    if bound is not None:
+        _log_ahead(dict(conn.execute(f"SELECT DeviceId, count(*) FROM raw_data WHERE TimeStamp >= TIMESTAMP '{bound}' GROUP BY 1").fetchall()), bound, verbose)
+    groups = _schedules(conn, bound)
+    if not groups:                  # nothing to add, and a new store would take its DeviceId type from no data
         for name, columns, frame in _output_tables(params):
             _write_table(conn, name, columns, frame, None, device_type)
         v_print("detector_health: no raw data in this run", verbose)
         return
+    bins, findings, judged = [], [], None
     try:
         _register_detectors(conn, params['detectors'])
-        H.attach_store(conn, None, name=STORE, horizon_days=params['horizon_days'], options=params['options'], ped=params['ped'])
-        bins, findings, judged, after = [], None, None, None
-        for time in _verdict_times(*_typical_events(conn)):
-            stats = _update_to(H, conn, params, time, after)
-            _log_held_back(stats, None, verbose)
-            after = time
-            if stats.through is not None and stats.through < time:
-                result = _judge(H, conn, params, time, bin_size)
-                bins, findings, judged = bins + [result.bins], result.findings, time
-        stats = _update_to(H, conn, params, end, after)
-        _log_held_back(stats, end, verbose)
-        if stats.through is None:
-            return
-        if stats.through >= end:    # the store is already past this run: its rows were late
-            end = _next_quarter(stats.through)
-        if judged != end:
-            result = _judge(H, conn, params, end, bin_size)
-            bins, findings, judged = bins + [result.bins], result.findings, end
+        ped_history = _ped_history(conn, params, device_type)
+        for (times, end), devices in groups.items():
+            # each schedule's signals in a store of their own: no signal's events move another's verdict times
+            conn.register(f'{DETECTORS}_devices_in', pd.DataFrame({'DeviceId': devices}))
+            conn.execute(f"""CREATE OR REPLACE TEMP VIEW {DETECTORS}_raw AS SELECT * FROM raw_data
+                             WHERE DeviceId IN (SELECT DeviceId::{device_type} FROM {DETECTORS}_devices_in)"""
+                         + ('' if bound is None else f" AND TimeStamp < TIMESTAMP '{bound}'"))
+            H.attach_store(conn, None, name=STORE, horizon_days=params['horizon_days'], options=params['options'], ped=params['ped'])
+            try:
+                got, found, at = _judge_group(H, conn, params, bin_size, times, end, verbose, ped_history)
+            finally:
+                H.detach_store(conn, STORE)
+                conn.execute(f"DROP VIEW IF EXISTS {DETECTORS}_raw")
+                conn.unregister(f'{DETECTORS}_devices_in')
+            bins += got
+            if found is not None:
+                findings.append(found.assign(TimeStamp=at))
+                judged = at if judged is None else max(judged, at)
         rows = [b for b in bins if len(b)]
-        for name, columns, frame in _output_tables(params, pd.concat(rows, ignore_index=True) if rows else None, findings):
+        found = pd.concat(findings, ignore_index=True) if findings else None
+        for name, columns, frame in _output_tables(params, pd.concat(rows, ignore_index=True) if rows else None, found):
             _write_table(conn, name, columns, frame, judged, device_type)
     finally:
         conn.execute(f"DROP TABLE IF EXISTS {DETECTORS}")
-        conn.execute(f"DROP VIEW IF EXISTS {DETECTORS}_rows")
+        conn.execute(f"DROP TABLE IF EXISTS {DETECTORS}_ped")
+        for view in (f'{DETECTORS}_rows', f'{DETECTORS}_ped_counts', f'{DETECTORS}_ped_logged'):
+            conn.execute(f"DROP VIEW IF EXISTS {view}")
+        try:
+            conn.execute(f"DROP VIEW IF EXISTS {DETECTORS}_ped_in")
+        except Exception:       # a frame given as ped_history
+            conn.unregister(f'{DETECTORS}_ped_in')
         if len(conn.execute("SELECT 1 FROM duckdb_databases() WHERE database_name = ?", [STORE]).fetchall()):
             H.detach_store(conn, STORE)
+
+
+def _judge_group(H, conn, params, bin_size, times, end, verbose, ped_history):
+    """The signals of one schedule: (their bins, the findings of their last judge, its time)."""
+    source = f'{DETECTORS}_raw'
+    bins, findings, judged, after = [], None, None, None
+    for time in times:
+        stats = _update_to(H, conn, params, source, time, after)
+        _log_held_back(stats, None, verbose)
+        after = time
+        if stats.through is not None and stats.through < time:
+            result = _judge(H, conn, params, time, bin_size, ped_history)
+            bins, findings, judged = bins + [result.bins], result.findings, time
+    stats = _update_to(H, conn, params, source, end, after)
+    _log_held_back(stats, end, verbose)
+    if stats.through is None:
+        return bins, findings, judged
+    if stats.through >= end:    # the store is already past this run: its rows were late
+        end = _next_quarter(stats.through)
+    if judged != end:
+        result = _judge(H, conn, params, end, bin_size, ped_history)
+        bins, findings, judged = bins + [result.bins], result.findings, end
+    return bins, findings, judged

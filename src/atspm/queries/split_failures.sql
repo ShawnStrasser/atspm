@@ -401,7 +401,7 @@ step8 AS (
     )
     SELECT TimeStamp, DeviceId, Detector, Phase,
         CAST(Green_ON + Green_OFF AS FLOAT) / 1000 AS Green_Time,
-        CAST(Green_ON AS FLOAT) / (Green_ON + Green_OFF) AS Green_Occupancy,
+        CAST(Green_ON AS FLOAT) / NULLIF(Green_ON + Green_OFF, 0) AS Green_Occupancy,  -- a cycle with no green time has none: NULL, never NaN
         CAST(Red_5_ON AS FLOAT) / {{red_time}}000 AS Red_Occupancy
     FROM step1b
 )

@@ -1,4 +1,6 @@
 import os
+import threading
+
 from jinja2 import Environment, FileSystemLoader
 from .utils import COMPLETE_BINS, WRITE_BINS_AT_ONCE
 
@@ -7,9 +9,18 @@ from .utils import COMPLETE_BINS, WRITE_BINS_AT_ONCE
 _template_dir = os.path.join(os.path.dirname(__file__), 'queries')
 _jinja_env = Environment(loader=FileSystemLoader(_template_dir))
 
+# conn mode: where this thread's run is known to have all its devices' events up to (results_end.sql, has_data.sql); None: from the data
+_run_context = threading.local()
+
+
+def set_finish_at(finish_at):
+    _run_context.finish_at = finish_at
+
+
 def render_query(query_name, **kwargs):
     # Get the template by name from the cached environment
     template = _jinja_env.get_template(f"{query_name}.sql")
+    kwargs.setdefault('finish_at', getattr(_run_context, 'finish_at', None))
     # Render the template with the provided keyword arguments
     return template.render(**kwargs)
 

@@ -177,9 +177,11 @@ def load_data(conn,
               drop_fall_back_hour=True,
               window=None,
               devices_table=None,
-              raw_store='raw_store'):
+              raw_store='raw_store',
+              plan=None):
     """window: (start, end), the events to read, start <= TimeStamp < end. devices_table: a table of the DeviceIds to read, for
-    raw_data and detector_config. raw_store: the name of the in-memory database raw_data is kept in."""
+    raw_data and detector_config. raw_store: the name of the in-memory database raw_data is kept in. plan: (table, lo, hi), each device's
+    events to read, from a table (atspm_dev, atspm_lo, atspm_hi) with lo and hi their bounds; hi None: no events."""
 
     # Reference point for the max_days_old filters below. A run whose raw data is empty has no
     # MIN(TimeStamp), and a bare None would be interpolated into SQL as the string 'None'. The
@@ -221,6 +223,12 @@ def load_data(conn,
             fall_back_filter += f" AND {stamp} >= TIMESTAMP '{window[0]}' AND {stamp} < TIMESTAMP '{window[1]}'"
         if devices_table is not None:
             fall_back_filter += f" AND {_quote_identifier(column_map['DeviceId'])} IN (SELECT DeviceId FROM {devices_table})"
+        if plan is not None:
+            table, lo, hi = plan
+            stamp, device = _quote_identifier(column_map['TimeStamp']), _quote_identifier(column_map['DeviceId'])
+            fall_back_filter += (" AND false" if hi is None else
+                                 f" AND {stamp} >= TIMESTAMP '{lo}' AND {stamp} < TIMESTAMP '{hi}' AND EXISTS (SELECT 1 FROM {table} "
+                                 f"WHERE atspm_dev = {device} AND {stamp} >= atspm_lo AND {stamp} < atspm_hi)")
 
         # raw_data sits for the whole run, the biggest table by far. Its own compressed in-memory database holds it in
         # about a sixth of the memory (compression happens at the checkpoint), and it reads about as fast.

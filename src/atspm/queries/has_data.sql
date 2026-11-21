@@ -14,6 +14,7 @@
 --   970  last event (TimeStamp)                                                                   always
 --   974  first bin not written (TimeStamp)                                                        always
 --   997  each of the last 4 finished bins with events: order only (TimeStamp), longest gap, minutes, -1 = flash status (Parameter)
+-- Each signal's events count from its own first bin not written; finish_at (conn mode): every signal of the run has all its events up to there.
 -- Only while a bin is part way through, all with TimeStamp = that bin unless noted:
 --   984 longest gap so far, minutes, 993 minutes in unexpected gaps so far, 991 flash status seen (TimeStamp = that event)
 -- This query returns Kind 'score' rows and Kind 'state' rows.
@@ -27,19 +28,24 @@ state AS MATERIALIZED (
     SELECT TimeStamp, DeviceId, EventId::INT AS EventId, Parameter::INT AS Parameter FROM {{from_table}} WHERE FALSE
     {%- endif %}
 ),
+open_bin AS MATERIALIZED (SELECT DeviceId, MAX(TimeStamp) AS Open_Bin FROM state WHERE EventId = 974 GROUP BY 1),
 ev AS MATERIALIZED (
-    SELECT DeviceId, TimeStamp, EventId::INT AS EventId, Parameter::INT AS Parameter,
-           GREATEST(time_bucket(INTERVAL '{{bin_size}} minutes', TimeStamp), (SELECT MAX(TimeStamp) FROM state WHERE EventId = 974)) AS Bin
-    FROM {{from_table}} WHERE EventId <= 218
+    SELECT e.DeviceId, e.TimeStamp, e.EventId::INT AS EventId, e.Parameter::INT AS Parameter,
+           GREATEST(time_bucket(INTERVAL '{{bin_size}} minutes', e.TimeStamp), o.Open_Bin) AS Bin
+    FROM {{from_table}} e LEFT JOIN open_bin o ON o.DeviceId = e.DeviceId WHERE e.EventId <= 218
 ),
 -- Bins before this are finished: the same rule as results_end.sql
 clock AS MATERIALIZED (
+    {%- if finish_at %}
+    SELECT GREATEST(TIMESTAMP '{{finish_at}}', (SELECT MAX(TimeStamp) FROM state WHERE EventId = 974)) AS Finish
+    {%- else %}
     SELECT GREATEST(
         CASE WHEN Bin_Start + INTERVAL '{{bin_size}} minutes' - Last_Event <= INTERVAL 1 SECOND
              THEN Bin_Start + INTERVAL '{{bin_size}} minutes'
              {%- if carry_bins %} ELSE Bin_Start{% else %} ELSE Bin_Start + INTERVAL '{{bin_size}} minutes'{% endif %} END,
         (SELECT MAX(TimeStamp) FROM state WHERE EventId = 974)) AS Finish
     FROM (SELECT MAX(TimeStamp) AS Last_Event, time_bucket(INTERVAL '{{bin_size}} minutes', MAX(TimeStamp)) AS Bin_Start FROM {{from_table}})
+    {%- endif %}
 ),
 flash_bin AS MATERIALIZED (
     SELECT DeviceId, Bin, MIN(F) AS F FROM (
@@ -49,7 +55,6 @@ flash_bin AS MATERIALIZED (
     ) GROUP BY 1, 2
 ),
 seen AS (SELECT DeviceId, TimeStamp AS Last_T FROM state WHERE EventId = 970),
-open_bin AS MATERIALIZED (SELECT DeviceId, MAX(TimeStamp) AS Open_Bin FROM state WHERE EventId = 974 GROUP BY 1),
 gaps AS MATERIALIZED (
     SELECT DeviceId, Bin, TimeStamp AS B, A FROM (
         SELECT DeviceId, Bin, TimeStamp, Seed, LAG(TimeStamp) OVER (PARTITION BY DeviceId ORDER BY TimeStamp) AS A
@@ -91,8 +96,8 @@ chain AS MATERIALIZED (
 ),
 -- What the memory says as this run starts
 carried AS MATERIALIZED (
-    SELECT DeviceId, FIRST(Mem_G ORDER BY Bin DESC) AS Mem_G FROM chain
-    WHERE Bin < (SELECT MAX(TimeStamp) FROM state WHERE EventId = 974) GROUP BY 1
+    SELECT c.DeviceId, FIRST(c.Mem_G ORDER BY c.Bin DESC) AS Mem_G FROM chain c JOIN open_bin o ON o.DeviceId = c.DeviceId
+    WHERE c.Bin < o.Open_Bin GROUP BY 1
 ),
 last_event AS MATERIALIZED (
     SELECT DeviceId, MAX(T) AS Last_T FROM (SELECT DeviceId, B AS T FROM gaps UNION ALL SELECT DeviceId, Last_T FROM seen) GROUP BY 1

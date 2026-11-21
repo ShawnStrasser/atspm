@@ -4,8 +4,11 @@
 -- once all of it is known, by the first run whose data reaches its end, so one bin is one row wherever runs
 -- are cut. A run whose last event is within a second of the end of a bin reached the end of that bin. Otherwise
 -- the bin it stopped in waits for the next run. A run with nothing after it (no unmatched events file) writes
--- all it has instead.
+-- all it has instead. finish_at (conn mode): every device of the run has all its events up to there, so results stop there.
 results_end AS (
+    {%- if finish_at %}
+    SELECT TIMESTAMP '{{finish_at}}' AS TimeStamp
+    {%- else %}
     SELECT CASE
         WHEN Bin_Start + INTERVAL '{{bin_size}} minutes' - Last_Event <= INTERVAL 1 SECOND
             THEN Bin_Start + INTERVAL '{{bin_size}} minutes'
@@ -20,4 +23,5 @@ results_end AS (
             time_bucket(INTERVAL '{{bin_size}} minutes', MAX(TimeStamp)) AS Bin_Start
         FROM raw_data
     )
+    {%- endif %}
 )

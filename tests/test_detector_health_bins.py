@@ -172,7 +172,7 @@ def test_each_run_its_own_bin_and_late_finds_only_inside_the_previous_day(two_da
 def test_the_first_runs_write_nothing_until_the_first_check(two_days, tmp_path):
   first = two_days[two_days['TimeStamp'] < T0 + pd.Timedelta(hours=6)]
   got = _run(first, _params(DETECTORS, state='', history=str(tmp_path / 'rows')))
-  assert set(got) == {'detector_health', 'health_state', 'health_rows'} and len(got['detector_health']) == 0
+  assert set(got) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history'} and len(got['detector_health']) == 0
 
 
 def test_a_retry_from_the_last_state_writes_the_same_rows_again(two_days, tmp_path):

@@ -1,6 +1,6 @@
 # Integrating atspm into an app
 
-This guide is for apps that keep their signal data in DuckDB. You pass `atspm` your connection, and it reads the events and detector config from your tables. It writes the results and its own state back to tables in one schema, and finds that state again on the next run. Your app only needs to schedule the runs.
+This guide is for apps that keep their signal data in DuckDB. You pass `atspm` your connection and an end time, and it reads the events and detector config from your tables. It writes the results to your tables or its own, keeps its state in a schema of its own, and goes on from that state, device by device, on the next run. Your app only needs to call it.
 
 Apps that hold data in pandas can keep passing DataFrames as before. See the README's [Usage Example](../README.md#usage-example).
 
@@ -21,7 +21,7 @@ Apps that hold data in pandas can keep passing DataFrames as before. See the REA
 - `DistanceFromStopBar`, `MPH` and `LatencyCorrection`;
 - `Lanes`, `TravelTime` and `RedDepartures`, which the Queue Model reads. [atspm-detector](https://github.com/ShawnStrasser/atspm-detector) can export all three.
 
-**How atspm finds them:** it uses the table or view named `raw_data` or `detector_config` if one has these columns, and otherwise the only one that does. If several fit, the run raises and names them; pass `raw_data='my_events'` or `detector_config='main.my_config'`. With no config table, the measures that need one write no rows.
+**How atspm finds them:** it uses the table or view named `raw_data` or `detector_config` if one has these columns, and otherwise the only one that does. If several fit, the run raises and names them; pass `raw_data='my_events'` or `detector_config='main.my_config'`. With no config table, a run with measures that need one raises and names them.
 
 ## One run
 
@@ -46,50 +46,67 @@ app = duckdb.connect('app.duckdb')     # your app's connection
 
 SignalDataProcessor(
     conn=app,
-    start='2026-11-19 08:00',
-    end='2026-11-19 08:15',            # events with start <= TimeStamp < end
+    end='2026-11-19 08:15',            # each device's events before end, from where it was
     bin_size=15,
     remove_incomplete=True,
     controller_type='maxtime',
     aggregations=AGGREGATIONS,
+    # start='2026-11-01',              # where a device with no state starts; default: its first event
     # devices=['1001', '1002'],        # default: every device
-    # schema='atspm',                  # default
+    # schema='atspm',                  # the state (default)
+    # output_schema='main',            # the results; default: schema
+    # max_hours=24,                    # a long catch-up in parts, each committed on its own
     # unmatched_event_settings={'max_days_old': 14},   # default
 ).run()
 ```
 
-`run()` reads the window, runs every measure, commits the results and the new state, and cleans up. It raises on any error. In that case nothing was written, and you can run the same window again.
+`run()` reads each device's new events, runs every measure, commits the results and the new state, and cleans up. It raises on any error. In that case nothing was written, and you can call it again.
 
 ## Scheduling
 
-Run every `bin_size` minutes, each window starting where the last one ended:
+Call it every `bin_size` minutes, or whenever new events are in, with the time now on the controllers' clock floored to the bin:
 
 ```python
 import pandas as pd
 
-def run_due_windows(app, last_end, lag=pd.Timedelta(minutes=5), bin_minutes=15):
-    """Runs every whole window from last_end up to now - lag. Returns the new last_end to store."""
-    bin_size = pd.Timedelta(minutes=bin_minutes)
-    until = (pd.Timestamp.now() - lag).floor(bin_size)
-    while last_end + bin_size <= until:
-        SignalDataProcessor(conn=app, start=last_end, end=last_end + bin_size, bin_size=bin_minutes,
-                            remove_incomplete=True, aggregations=AGGREGATIONS, verbose=0).run()
-        last_end += bin_size
-    return last_end
+def run_now(app, bin_minutes=15):
+    end = pd.Timestamp.now().floor(f'{bin_minutes}min')
+    SignalDataProcessor(conn=app, end=end, bin_size=bin_minutes, remove_incomplete=True,
+                        aggregations=AGGREGATIONS, max_hours=24, verbose=0).run()
 ```
 
+- **Each device on its own:** a device's position is the end of the last bin its state holds. A run reads its events from there up to the last bin its own events reach (its last event, a second on, floored to the bin), and never at or after `end`. There is no window to plan and no ingest lag to wait out: a device whose events come in late, or after an outage with the controller's buffered history, goes on from where it was when they arrive, and is worked out as if they had come on time. A silent device waits; nothing but its own events moves it on.
+- **Clocks:** nothing stamped at or after `end` is read, so a controller clock running ahead moves nothing.
 - **On the bin:** `start` and `end` must fall on bin boundaries counted from midnight. Anything else raises.
-- **Behind your ingest lag:** `end` must be late enough that every event before it has arrived. An event that arrives after its window has run is never read. Keep `lag` above your feed's worst delay.
-- **Longer windows** (an hour, or a backlog) are fine: the results are the same however the runs are cut.
-- **Running a window twice** raises `raw_data is older than the state`, and nothing is written. Store `last_end` in your own table, or derive it from your schedule.
+- **Catch-up:** with `max_hours`, a device reads at most that many hours per part and `run()` goes on part by part, each committed on its own, so memory stays bounded however long the backlog. The results are the same however the runs are cut.
+- **New devices:** a device with no state starts at `start`, or at its first event. Without `start`, once there is state, a run looks for each device's last event in the 7 days before `end`.
+- **Calling twice** reads nothing new the second time and writes nothing.
 - **One run at a time per database.** Your app can keep reading and writing its own tables during a run.
+
+## Events added later, and recalculating
+
+A run reads each device's events from its position on, so events your app inserts before a device's position (an upload of older data, a re-poll) are not read. Compare what you insert with `atspm.positions(app)` (`DeviceId`, `Position`, `Measures_Position`, `Health_Position`) and work the period out again:
+
+```python
+from atspm import positions, recalculate
+
+recalculate(app, devices=['1001'], start='2026-11-02', end='2026-11-03', aggregations=AGGREGATIONS,
+            bin_size=15, remove_incomplete=True, controller_type='maxtime')   # the same settings as your runs
+```
+
+Do the same after a detector config change. `recalculate` reads each device from `start` less a lead-in (`lead_in_hours`, default 2; with `detector_health` its `horizon_days` and a day), with no state, and replaces only those devices' rows in `[start, end)`:
+- **A period that reaches a device's position** (`end` at or after it): the device is read on to `end`, its rows from `start` on are replaced and its state is rebuilt there, so the next runs go on from it.
+- **A period inside the history:** the device is read `lead_out_hours` (default 2) past `end`, so the period's last bins are whole, and further while an interval that started in the period (a `timeline` event) is still open, up to its position. Its state stays as it is. An interval that started before `start` keeps its row.
+- **All or nothing:** each part (of at most `max_hours`, default 24) deletes the old rows, adds the new ones and replaces the state where it is rebuilt in one transaction.
 
 ## The schema
 
-All results and state go to one schema in your database, `atspm` by default. `atspm` creates it on the first run.
+The state goes to one schema in your database, `atspm` by default, and the results there too unless you pass `output_schema`. `atspm` creates the schemas and tables it needs on the first run.
 
 **Output tables**, one per measure, such as `atspm.arrival_on_green`, `atspm.approach_delay` and `atspm.timeline`:
 - Each run adds its new rows.
+- **Into your own tables:** with `output_schema='main'`, a table of yours with a measure's name takes its rows by column name, cast to your column types. A float NaN goes in as NULL. A row with NULL in a NOT NULL column is left out, printed and counted in `processor.dropped_rows`, so one bad row does not stop the run. Output columns your table lacks are left out and named; your table is never altered. A NOT NULL column with no default that `atspm` does not write raises before anything is written.
+- **Inputs only:** give an aggregation run only as another's input `'keep': False`, for example `{'name': 'arrival_on_green', 'params': {...}, 'keep': False}` for `platoon_ratio`, and its table is not written.
 - A bin is written once, by the first run that has all its data, so you never update or deduplicate rows.
 - Columns and types are those in the README's [Output Schemas](../README.md#output-schemas). A table is created on the first run that writes it.
 - A column added in a newer version is added to the existing table, and older rows read NULL.
@@ -102,6 +119,7 @@ All results and state go to one schema in your database, `atspm` by default. `at
 | `sf_unmatched` | `split_failures`' unfinished cycles |
 | `health_state` | `detector_health`'s state |
 | `health_rows` | `detector_health`'s rows for its whole-day check. Rows the state no longer needs are deleted each run |
+| `health_ped_history` | `detector_health`'s ped press counts for the sudden stop against the button's own weeks, kept `horizon_days + ped_history_days + 1` days |
 
 - **First run:** with no state tables, a run is a first run.
 - **Device subsets:** each run replaces only the state rows of its own devices, so separate runs over separate subsets equal one run over all of them.
@@ -118,34 +136,35 @@ GROUP BY ALL;
 
 ## Atomic runs and your connection
 
-- **All or nothing:** a run adds its outputs and replaces its state in one transaction. A run that fails, or a process that dies, leaves everything as it was before the run.
+- **All or nothing:** a run (each part, with `max_hours`) adds its outputs and replaces its state in one transaction. A run that fails, or a process that dies, leaves everything as it was before the run.
 - **Your connection is left as it was:** the run works on a cursor of your connection, in a private in-memory database, and detaches it at the end. Your tables, default database and settings are untouched, and the connection stays open.
 - **Memory and threads:** the run uses your connection's DuckDB settings (`memory_limit`, `threads`, `temp_directory`). Set them there if you need limits.
 
 ## detector_health
 
 - **Detectors table:** name your table of [atspm-detector](https://github.com/ShawnStrasser/atspm-detector) answers in `detectors`, for example `'detectors': 'main.detector_answers'`. Leave it out to fall back to `detector_config`.
-- **State and history:** they are kept in the schema (`health_state`, `health_rows`), so leave the `state` and `history` parameters out.
-- **Devices:** `detector_health` judges each signal's clock against the typical signal, so it runs over all devices; leave `devices` out.
-- **The whole-day check** runs by itself at the first run past midnight. `workers` sets how many processes it uses.
+- **State and history:** they are kept in the schema (`health_state`, `health_rows`, `health_ped_history`), so leave the `state`, `history`, `ped_history` and `complete_through` parameters out. Your app needs no state tables or history files of its own.
+- **Each signal on its own:** its bins and whole-day checks move on with its own events, as the measures do, so `devices` works, and a signal that reports late gets the rows it would have had on time.
+- **The whole-day check** runs by itself at the first run a signal's events pass midnight. `workers` sets how many processes it uses.
 
-## Moving from file state
+## Moving from state your app kept
 
-If your app already ran `atspm` with state files, load them into the schema once, before the first `conn` run:
+If your app kept the state itself (DataFrames, files, or tables of its own), move it into the schema once, before the first `conn` run:
 
-```sql
-CREATE SCHEMA atspm;
-CREATE TABLE atspm.unmatched_events AS SELECT * FROM 'state/unmatched_events.parquet';
-CREATE TABLE atspm.sf_unmatched AS SELECT * FROM 'state/sf_unmatched.parquet';
-CREATE TABLE atspm.health_state AS SELECT * FROM 'state/health_state.parquet';
-CREATE TABLE atspm.health_rows AS SELECT * FROM 'health_rows/*.parquet';
+```python
+from atspm import move_state
+
+move_state(app, schema='atspm',
+           unmatched_events='AtspmStateUnmatchedEvents',    # a table of yours, a DataFrame, or a file path
+           sf_unmatched='AtspmStateSfUnmatched',
+           health_state='DetectorHealthState',
+           health_rows='detector_health_history')           # the folder of saved health_rows, one file per run
 ```
 
-Leave out any table you do not have. Then start at the window after the last one your app ran.
+Leave out what you do not have. It moves everything in one transaction, and raises if a table there already has rows (`replace=True` replaces them). A `health_state` from before `atspm-detector` 2.2.0 is converted at the first run. Then drop your own state tables and files, and call runs with `end` only: each device goes on from the state it had.
 
 ## Limits
 
 - One `atspm` run at a time per database.
 - One measure list per schema.
-- `detector_health` cannot run on a subset of devices.
 - `output_dir`, `to_sql` and the file paths of `unmatched_event_settings` do not apply with `conn`, and raise.

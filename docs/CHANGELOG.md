@@ -1,5 +1,31 @@
 # Release Notes
 
+### Version 3.2.0 (November 20, 2026)
+
+Every measure's rows are unchanged, but for `has_data`'s fix below. Needs `atspm-detector` 2.2.0.
+
+#### Breaking Changes:
+
+- **conn mode: each device goes on from its own position, and `start` is optional.** A run reads each device's events from the end of the last bin its state holds up to the last bin its own events reach, never at or after `end`. A device that reports late goes on from where it was at a later run: nothing is skipped, and no run fails with `raw_data is older than the state` because another device is behind. A silent device waits. A device with no state starts at `start`, or at its first event. A window already run writes nothing instead of raising. Devices with nothing new are not touched. Your scheduler only needs `end`.
+- **`detector_health` tracks each signal on its own** (`atspm-detector` 2.2.0): its bins and whole-day checks move on with each signal's own events. With conn it runs with `devices` too, and a state from before (one set of markers for all signals) is converted in place at the first run. New params `now`, `complete_through`, `ped_history` and `ped_history_days`; with conn, `complete_through` is each signal's read and `state`, `history`, `ped_history` and `complete_through` are not taken. The new table `health_ped_history` feeds the ped sudden stop against the button's own weeks.
+- **A measure that reads the detector config raises without one**, before anything runs, naming the measures (with conn it used to print a line and write no rows).
+
+#### New Features:
+
+- **`output_schema`** (conn): the outputs go to another schema than the state, for example `'main'` to add to your own tables. Rows go in by column name, cast to your column types; a float NaN goes in as NULL; a row with NULL in a NOT NULL column is left out, printed and counted in `processor.dropped_rows` rather than failing the run; output columns your table lacks are left out and named; your table is never altered. Outputs and state still commit in one transaction.
+- **`'keep': False`** on an aggregation run only as another's input (`arrival_on_green` for `platoon_ratio`): its table is not written, with or without conn. On an aggregation nothing listed reads, it raises.
+- **`max_hours`** (conn): a long catch-up reads at most that many hours a device per part, each part committed on its own; `run()` goes on until every device reaches `end`.
+- **`atspm.positions(app, schema='atspm')`**: each device's position (`Position`, `Measures_Position`, `Health_Position`), to compare with events your app inserts.
+- **`atspm.recalculate(app, devices, start, end, aggregations=...)`**: works a past period of some devices out again (detector config changed, older events added). It reads from `start` less a lead-in (2 hours; with `detector_health` its horizon and a day) and replaces only their rows in `[start, end)`. A period that reaches a device's position rebuilds its state there; one inside the history reads 2 hours past `end`, and further while an interval that started in the period is still open, and leaves the state alone. In one transaction per part.
+- **`atspm.move_state(app, unmatched_events=..., sf_unmatched=..., health_state=..., health_rows=..., health_ped_history=...)`**: moves state your app kept (DataFrames, files, or your own tables) into the schema once, in one transaction.
+
+#### Fixes:
+
+- **conn mode: a table the run creates and fills with 122,880 rows or more reads back.** DuckDB 2.0.0 reads such a table as empty on that connection until a CHECKPOINT; the run now makes its tables before its transaction.
+- **`split_failures`' `Green_Occupancy` is NULL, not NaN, for a cycle with no green time**, so a NOT NULL column takes the row.
+- **`remove_incomplete` no longer applies to a run of `detector_health` alone**, which reads raw events, not bins.
+- **`has_data` counts each signal's events from its own first bin not written**, not the latest of any signal's: a signal behind the others in an incremental run lost its events before the others' bin.
+
 ### Version 3.1.0 (November 19, 2026)
 
 #### Breaking Changes:

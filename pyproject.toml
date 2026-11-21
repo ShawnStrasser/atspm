@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atspm"
-version = "3.1.0"
+version = "3.2.0"
 authors = [
   { name="Shawn Strasser", email="shawn.strasser@odot.oregon.gov" },
 ]
@@ -23,7 +23,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "atspm-detector>=2.0.0",
+    "atspm-detector>=2.2.0",
     "duckdb>=2.0.0",
     "jinja2",
     "pyarrow",

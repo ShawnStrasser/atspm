@@ -1,9 +1,9 @@
 import duckdb
 import time
 from .data_loader import load_data
-from .data_aggregator import aggregate_data, render_query
+from .data_aggregator import aggregate_data, render_query, set_finish_at
 from .data_saver import save_data
-from .conn_mode import (ConnMode, HISTORY_TABLE, INTERNAL_TABLES, STATE_TABLES as CONN_STATE_TABLES, check_settings as check_conn_settings,
+from .conn_mode import (ConnMode, HISTORY_TABLE, INTERNAL_TABLES, PED_HISTORY_TABLE, STATE_TABLES as CONN_STATE_TABLES, check_settings as check_conn_settings,
                         check_no_conn_settings)
 from .detector_health import detector_health_params, run_detector_health
 from .utils import COMPLETE_BINS, STATE_EVENT_IDS, WRITE_BINS_AT_ONCE
@@ -47,10 +47,12 @@ OWN_CARRY_AGGREGATIONS = (*ARRIVAL_CARRY_AGGREGATIONS, 'ped', 'yellow_red', 'arr
 # timeline's instant events (see timeline.sql)
 INSTANT_EVENT_CLASSES = ('Pattern Change', 'Cycle Length Change', 'Offset Change', 'Interval Advance', 'Clock Update', 'Power Failure', 'Power Restored')
 
+# The measures that read the detector config
+NEEDS_DETECTOR_CONFIG = {'arrival_on_green', 'platoon_ratio', 'approach_delay', 'arrival_pattern', 'left_turn_gaps', 'split_failures', 'yellow_red'}
 # Every setting a run takes. A misspelled name would otherwise do nothing, with no message. detector_health checks its own.
 SETTINGS = {'raw_data', 'detector_config', 'bin_size', 'output_dir', 'output_to_separate_folders', 'output_format',
             'output_file_prefix', 'remove_incomplete', 'drop_fall_back_hour', 'unmatched_event_settings', 'to_sql', 'verbose',
-            'aggregations', 'controller_type', 'conn', 'start', 'end', 'devices', 'schema'}
+            'aggregations', 'controller_type', 'conn', 'start', 'end', 'devices', 'schema', 'output_schema', 'max_hours'}
 STATE_SETTINGS = {'df_or_path', 'split_fail_df_or_path', 'max_days_old', 'first_run'}
 AGGREGATION_PARAMS = {
     'has_data': set(),
@@ -90,7 +92,20 @@ def _check_names(settings):
     unknown = sorted(set(settings.get('unmatched_event_settings') or {}) - STATE_SETTINGS)
     if unknown:
         raise ValueError(f"unmatched_event_settings: unknown names {unknown}; it takes {sorted(STATE_SETTINGS)}")
-    for agg in settings.get('aggregations') or []:
+    aggregations = settings.get('aggregations') or []
+    for agg in aggregations:
+        extra = sorted(set(agg) - {'name', 'params', 'keep'})
+        if extra:
+            raise ValueError(f"{agg['name']}: unknown keys {extra}; an aggregation takes name, params and keep")
+        if 'keep' in agg and not isinstance(agg['keep'], bool):
+            raise ValueError(f"{agg['name']}: keep must be True or False")
+        if agg.get('keep') is False:
+            users = sorted(a['name'] for a in aggregations if agg['name'] in AGGREGATION_DEPENDENCIES.get(a['name'], ()))
+            if agg['name'] == 'has_data' and settings.get('remove_incomplete'):
+                users.append('remove_incomplete')
+            if not users:
+                raise ValueError(f"{agg['name']}: keep=False is for an aggregation run only as another's input, and none listed needs "
+                                 f"{agg['name']}: leave it out of aggregations instead")
         known = AGGREGATION_PARAMS.get(agg['name'])
         unknown = [] if known is None else sorted(set(agg.get('params', {})) - known)
         if unknown:
@@ -337,7 +352,9 @@ class SignalDataProcessor:
 
     def __init__(self, **kwargs):
         """Initializes the SignalDataProcessor with the provided keyword arguments."""
+        recalc = kwargs.pop('_recalc', None)     # recalculate()'s, see conn_mode.ConnMode
         _check_names(kwargs)
+        self._settings = dict(kwargs)   # for run()'s next part when max_hours leaves more to read
         app = kwargs.pop('conn', None)
         if app is None:
             check_no_conn_settings(kwargs)
@@ -348,6 +365,10 @@ class SignalDataProcessor:
         self.end = None
         self.devices = None
         self.schema = 'atspm'
+        self.output_schema = None   # conn mode: where outputs go, by default schema
+        self.max_hours = None       # conn mode: the most hours of events a device reads in one part of run()
+        self._plan = None           # conn mode: (lowest, highest) bound of this run's reads, None when nothing is new
+        self.dropped_rows = {}      # conn mode: output table -> rows left out for a NULL in a NOT NULL column of the app's table
         self._conn_mode = None # conn mode: the app's connection, see conn_mode.py
         self.raw_data = None
         self.detector_config = None
@@ -385,6 +406,9 @@ class SignalDataProcessor:
             # Then sort by dependency order (e.g., has_data before timeline, timeline before phase_wait)
             self.aggregations = _sort_aggregations_by_dependency(self.aggregations, self.verbose)
 
+        if self.remove_incomplete and self.aggregations and all(d['name'] == 'detector_health' for d in self.aggregations):
+            # detector_health reads raw events, not bins, so remove_incomplete does not apply to it
+            self.remove_incomplete = False
         if self.remove_incomplete:
             # raise error if 'has_data' aggregation is not in aggregations
             assert any(d['name'] == 'has_data' for d in self.aggregations), "Remove_incomplete requires 'has_data' aggregation!"
@@ -402,7 +426,8 @@ class SignalDataProcessor:
         ]
      
         if app is not None:
-            self._open_conn_mode(app, start, end)
+            self._open_conn_mode(app, start, end, recalc)
+        self._check_detector_config()
 
         # Check format of unmatched_event_settings
         # Duckdb needs quotes if it is a file path, but not if it is a dataframe
@@ -866,6 +891,14 @@ class SignalDataProcessor:
         """)
 
     def aggregate(self):
+        """Runs the aggregations. With conn, every device of the run has its events up to the same bin, where results stop."""
+        set_finish_at(self._plan[1] if self._conn_mode is not None and self._plan is not None else None)
+        try:
+            return self._aggregate()
+        finally:
+            set_finish_at(None)
+
+    def _aggregate(self):
         """Runs all aggregations."""
         # Instantiate a dictionary to store runtimes
         self.runtimes = {}
@@ -1098,25 +1131,43 @@ class SignalDataProcessor:
         if self.known_detector_days is not None and not self.to_sql:
             self._save_known_detectors()
 
+        # Inputs to other aggregations only (keep=False): not saved
+        for name in self._not_kept():
+            self.conn.execute(f'DROP TABLE IF EXISTS "{name}"')
+
         # Print out runtimes
         v_print(f"\n\nTotal aggregation runtime: {sum(self.runtimes.values()):.2f} seconds.", self.verbose)
         v_print("\nIndividual Query Runtimes:", self.verbose)
         for name, runtime in self.runtimes.items():
             v_print(f"{name}: {runtime:.2f} seconds", self.verbose)
 
+    def _not_kept(self):
+        """The aggregations run only as inputs to others (keep=False), whose tables are not saved."""
+        return {a['name'] for a in getattr(self, 'aggregations', None) or [] if a.get('keep') is False}
+
+    def _check_detector_config(self):
+        """The measures that read a detector config raise a clear error without one, before anything runs."""
+        needs = sorted({a['name'] for a in getattr(self, 'aggregations', None) or []} & NEEDS_DETECTOR_CONFIG)
+        if needs and self.detector_config is None and not self.to_sql:
+            if self._conn_mode is not None:
+                self.close()
+            raise ValueError(f"{needs} need a detector config: pass detector_config"
+                             + (", or keep a table or view named detector_config in the app's database" if self._conn_mode is not None else ''))
+
     # ---- conn mode (see conn_mode.py)
 
-    def _open_conn_mode(self, app, start, end):
+    def _open_conn_mode(self, app, start, end, recalc=None):
         """The app's cursor in a database of the run's own, the app's tables to read, and the state found in the schema."""
         self.start, self.end = start, end
-        mode = ConnMode(app, start, end, self.devices, self.schema, self.verbose)
+        mode = ConnMode(app, start, end, self.devices, self.schema, self.verbose, self.output_schema,
+                        output_names=set(AGGREGATION_PARAMS) | {'detector_health', 'detector_health_findings'}, recalc=recalc)
         self._conn_mode, self.conn = mode, mode.cursor
         self._closed = False
         try:
             self.raw_data = mode.source(self.raw_data, 'raw_data')
             self.detector_config = mode.source(self.detector_config, 'detector_config')
             if self.detector_config is None:
-                v_print("No detector config found in the app's database: measures that read it write no rows.", self.verbose)
+                v_print("No detector config found in the app's database.", self.verbose)
             mode.make_devices_table(self.raw_data)
             names = {agg['name'] for agg in getattr(self, 'aggregations', [])}
             settings = {'df_or_path': mode.state('unmatched_events'),
@@ -1126,8 +1177,12 @@ class SignalDataProcessor:
             self.unmatched_event_settings = settings
             for agg in getattr(self, 'aggregations', []):
                 if agg['name'] == 'detector_health':
-                    agg['params']['state'] = lambda: mode.relation('health_state')
+                    agg['params']['state'] = (lambda: mode.relation('health_state')) if recalc is None else ''
                     agg['params']['history'] = lambda: mode.relation(HISTORY_TABLE)
+                    agg['params']['ped_history'] = lambda: mode.relation(PED_HISTORY_TABLE)
+                    # each signal's events are read up to the last bin its own events reach: its bins and midnights up to there close
+                    agg['params']['complete_through'] = mode.health_through
+                    self._health_keep_days = agg['params']['horizon_days'] + agg['params']['ped_history_days'] + 1
                     detectors = agg['params'].get('detectors')
                     named = mode._named(detectors) if isinstance(detectors, str) else None
                     if named is not None:
@@ -1139,23 +1194,38 @@ class SignalDataProcessor:
     def _load_options(self):
         if self._conn_mode is None:
             return {}
-        return {'window': (self.start, self.end), 'devices_table': self._conn_mode.devices_table, 'raw_store': self._conn_mode.raw_store}
+        mode = self._conn_mode
+        self._plan = mode.make_plan(self.raw_data, self.start, self.end, getattr(self, 'bin_size', 15), self.max_hours)
+        lo, hi = self._plan or (None, None)
+        return {'devices_table': mode.devices_table, 'raw_store': mode.raw_store, 'plan': ('temp.atspm_plan', lo, hi)}
 
     def _commit(self):
         """Appends the outputs and replaces the state of this run's devices in the schema, in one transaction: all or nothing."""
         mode = self._conn_mode
-        tables = mode.work_tables()
+        tables = [t for t in mode.work_tables() if t not in self._not_kept()]
+        state = [t for t in tables if t in CONN_STATE_TABLES or t in (HISTORY_TABLE, PED_HISTORY_TABLE)]
+        outputs = [t for t in tables if t not in INTERNAL_TABLES and t not in state]
+        recalc = mode.recalc
+        if recalc is not None and not recalc['state']:     # a period inside the history: the state stays as it is
+            state, tables = [], [t for t in tables if t not in CONN_STATE_TABLES and t not in (HISTORY_TABLE, PED_HISTORY_TABLE)]
+        mode.create_missing(state, outputs)
+        mode.dropped = {}
+        if recalc is not None:
+            mode.recalc_keep_window(outputs)
         self.conn.execute("BEGIN TRANSACTION")
         try:
-            self.conn.execute(f"CREATE SCHEMA IF NOT EXISTS {mode.schema_ref()}")
-            for table in tables:
-                if table not in INTERNAL_TABLES and table not in CONN_STATE_TABLES and table != HISTORY_TABLE:
-                    mode.append(table)
+            if recalc is not None:
+                mode.recalc_clear_window(outputs)
+                if recalc['state']:
+                    mode.drop_device_history([HISTORY_TABLE, PED_HISTORY_TABLE])
+            for table in outputs:
+                mode.append(table)
             self._write_state(tables)
             self.conn.execute("COMMIT")
         except Exception:
             self.conn.execute("ROLLBACK")
             raise
+        self.dropped_rows = dict(mode.dropped)
 
     def _write_state(self, tables):
         mode = self._conn_mode
@@ -1163,9 +1233,13 @@ class SignalDataProcessor:
             if table in tables:
                 mode.replace_state(table)
         if HISTORY_TABLE in tables:
-            mode.append(HISTORY_TABLE)
+            mode.append(HISTORY_TABLE, state=True)
             if 'health_state' in tables:
                 mode.keep_listed_history()
+        if PED_HISTORY_TABLE in tables:
+            mode.append(PED_HISTORY_TABLE, state=True)
+            if 'health_state' in tables:
+                mode.keep_recent_ped_history(self._health_keep_days)
 
     def save(self):
         """Saves the processed data: to files, or with conn to the app's tables in one transaction."""
@@ -1202,12 +1276,27 @@ class SignalDataProcessor:
         self._closed = True
 
     def run(self):
-        """Runs the complete data processing pipeline."""
+        """Runs the complete data processing pipeline. With conn and max_hours, runs again while a device has more to read up to end,
+        each part committed on its own."""
+        part = self
+        while True:
+            more = part._run_once()
+            if part.to_sql:
+                return more
+            if not more:
+                return
+            part = SignalDataProcessor(**self._settings)
+
+    def _run_once(self):
         try:
             self.load()
+            if self._conn_mode is not None and self._plan is None:
+                v_print("No device has new events.", self.verbose)
+                return False
             self.aggregate()
             if self.to_sql:
                 return self.sql_queries
             self.save()
+            return self._conn_mode is not None and self._conn_mode.more
         finally:
             self.close()

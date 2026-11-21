@@ -186,3 +186,15 @@ def test_real_events_cut_at_every_quarter_hour_and_inside_bins():
             last = end
         runs = pd.concat(parts).sort_values(keys).reset_index(drop=True)
         pd.testing.assert_frame_equal(one, runs, check_dtype=False)
+
+
+def test_a_cycle_with_no_green_time_has_no_occupancy_not_nan():
+    # The yellow of the cycle at 500 s is logged at its green: 0 / 0 green time is NULL, never NaN, which a NOT NULL column does not stop
+    rows = [(s, e, p) if (s, e) != (530, 8) else (500, 8, 2) for s, e, p in CYCLES] + REACHED + [(495, 82, 5), (560, 81, 5)]
+    for by_cycle in (True, False):
+        p = SignalDataProcessor(raw_data=events(rows), detector_config=CONFIG, bin_size=15, verbose=0, aggregations=sf(by_cycle))
+        p.load()
+        p.aggregate()
+        nan = p.conn.sql("SELECT count(*) FILTER (isnan(Green_Occupancy)), count(*) FILTER (isnan(Red_Occupancy)), count(*) FROM split_failures").fetchall()[0]
+        p.conn.close()
+        assert nan[:2] == (0, 0) and nan[2] > 0

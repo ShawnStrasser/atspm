@@ -3,40 +3,66 @@
 The processor works on a cursor of the app's connection, in an in-memory database of its own that it attaches under a unique
 name and USEs, so its tables never meet the app's and the app's connection keeps its default database. It reads the raw events
 and the detector config where they are in the app's database, and the state it left there the run before. save() appends the
-outputs and replaces the state in one schema of the app's database in one transaction: a failed run writes nothing. close()
-detaches what the run attached and closes the cursor, never the app's connection."""
+outputs (to output_schema, by default the state's schema) and replaces the state in its schema, in one transaction: a failed run
+writes nothing. close() detaches what the run attached and closes the cursor, never the app's connection.
+
+Each device goes on from its own position: the end of the last bin its state holds (the bin of its last event in unmatched_events
+or sf_unmatched, else detector_health's last bin). A run reads each device's events from its position up to the last bin its own
+events reach (its last event, a second on, floored to the bin), and never at or after end, so a device that reports late goes on
+from where it was at a later run, and one that is silent waits. A device with no state starts at start, or at its first event.
+Devices with nothing new are not touched. With max_hours each device reads at most that much, and run() goes on in further runs.
+
+Outputs go into a table of the output schema by name, cast to its column types, so an app's own existing tables can take them: a
+float NaN goes in as NULL, a row with NULL in a NOT NULL column is left out (counted in the processor's dropped_rows and printed),
+and an app's table is never altered: output columns it lacks are left out and named. A table atspm makes is made with all the
+output's columns, and a table of the state's schema is given any it lacks."""
 import os
 import re
 
 import pandas as pd
 
 from .data_loader import TableSource, _COLUMN_VARIANTS, _normalize_column_name, _quote_identifier
+from .utils import v_print
 
-CONN_SETTINGS = ('start', 'end', 'devices', 'schema')
+CONN_SETTINGS = ('start', 'end', 'devices', 'schema', 'output_schema', 'max_hours')
 NOT_IN_CONN_MODE = ('output_dir', 'output_to_separate_folders', 'output_format', 'output_file_prefix', 'to_sql')
 RESERVED_SCHEMAS = {'main', 'temp', 'information_schema', 'pg_catalog'}
+NOT_FOR_OUTPUTS = {'temp', 'information_schema', 'pg_catalog'}
+SCHEMA_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+FLOAT_TYPES = {'FLOAT', 'DOUBLE', 'REAL', 'FLOAT4', 'FLOAT8'}
 # The tables of the work database that are inputs or steps, not outputs
 INTERNAL_TABLES = {'raw_data', 'detector_config', 'unmatched_previous', 'sf_unmatched_previous', 'sf_final'}
-# State: the rows of this run's devices are replaced. health_rows is history: added to, and kept while the state lists its run.
+# State: the rows of this run's devices are replaced. health_rows is history: added to, and kept while the state lists its run for its
+# signal. health_ped_history: added to, and kept for the ped sudden stop's look-back.
 STATE_TABLES = ('unmatched_events', 'sf_unmatched', 'health_state')
 HISTORY_TABLE = 'health_rows'
-HEALTH_RUN_ID = 9605        # atspm-detector's code for a run the health state lists
+PED_HISTORY_TABLE = 'health_ped_history'
+HEALTH_RUN_ID = 9605        # atspm-detector's code for a run a signal's health state lists
+HEALTH_BINS_THROUGH = 9602  # atspm-detector's code for the end of a signal's last bin
+HEALTH_MARKERS = (9602, 9603, 9604, 9605)     # atspm-detector's per-signal markers (a state before 2.2 held them once, DeviceId NULL)
+LAST_EVENT = 936            # unmatched_events' row of each device's last event
+SCAN_DAYS = 7               # without start, how far before end a run looks for each device's last event
 RAW_COLUMNS = {'TimeStamp', 'DeviceId', 'EventId', 'Parameter'}
 CONFIG_COLUMNS = {'deviceid', 'phase', 'parameter', 'function'}
 PATH_LIKE = re.compile(r'[\\/*]|\.(parquet|csv|json)$', re.IGNORECASE)
 
 
 def check_settings(settings):
-    """Raises on settings that do not fit conn mode, before anything is attached. Returns start and end as Timestamps."""
-    if settings.get('start') is None or settings.get('end') is None:
-        raise ValueError("conn mode needs start and end: the window of events to run, start <= TimeStamp < end")
-    start, end = pd.Timestamp(settings['start']), pd.Timestamp(settings['end'])
-    if end <= start:
+    """Raises on settings that do not fit conn mode, before anything is attached. Returns start (None: not given) and end as Timestamps."""
+    if settings.get('end') is None:
+        raise ValueError("conn mode needs end: each device's events are read up to it, TimeStamp < end")
+    start = None if settings.get('start') is None else pd.Timestamp(settings['start'])
+    end = pd.Timestamp(settings['end'])
+    if start is not None and end <= start:
         raise ValueError(f"end ({end}) must come after start ({start})")
     bin_size = settings.get('bin_size', 15)
     for name, t in (('start', start), ('end', end)):
-        if (t - t.normalize()) % pd.Timedelta(minutes=bin_size) != pd.Timedelta(0):
+        if t is not None and (t - t.normalize()) % pd.Timedelta(minutes=bin_size) != pd.Timedelta(0):
             raise ValueError(f"{name} ({t}) must fall on a {bin_size}-minute bin: runs cut inside a bin write it twice")
+    max_hours = settings.get('max_hours')
+    if max_hours is not None and (not isinstance(max_hours, (int, float)) or isinstance(max_hours, bool) or max_hours <= 0
+                                  or (max_hours * 60) % bin_size):
+        raise ValueError(f"max_hours must be a number of hours above 0 that is whole bins, not {max_hours!r}")
     for name in NOT_IN_CONN_MODE:
         if settings.get(name):
             raise ValueError(f"{name} does not apply with conn: results go to tables in the schema '{settings.get('schema', 'atspm')}'")
@@ -45,18 +71,114 @@ def check_settings(settings):
         raise ValueError(f"With conn the state is kept in the schema's tables and found there: unmatched_event_settings takes only "
                          f"max_days_old, not {extra}")
     schema = settings.get('schema', 'atspm')
-    if not isinstance(schema, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', schema) or schema.lower() in RESERVED_SCHEMAS:
+    if not isinstance(schema, str) or not SCHEMA_NAME.fullmatch(schema) or schema.lower() in RESERVED_SCHEMAS:
         raise ValueError(f"schema must be a plain name of a schema of its own, not {schema!r}: the run replaces state tables in it")
+    output_schema = settings.get('output_schema')
+    if output_schema is not None and (not isinstance(output_schema, str) or not SCHEMA_NAME.fullmatch(output_schema)
+                                      or output_schema.lower() in NOT_FOR_OUTPUTS):
+        raise ValueError(f"output_schema must be a plain name of a schema of the app's database, such as 'main', not {output_schema!r}")
     for agg in settings.get('aggregations') or []:
         if agg['name'] != 'detector_health':
             continue
-        if settings.get('devices') is not None:
-            raise ValueError("detector_health keeps one state for all devices and judges clocks against the typical signal: "
-                             "with conn, run it with devices left out")
-        given = sorted({'state', 'history'} & set(agg.get('params') or {}))
+        given = sorted({'state', 'history', 'ped_history', 'complete_through'} & set(agg.get('params') or {}))
         if given:
-            raise ValueError(f"With conn, detector_health's state and history are kept in the schema's tables: leave out {given}")
+            raise ValueError(f"With conn, detector_health's state and history are kept in the schema's tables and each signal goes on "
+                             f"from its own: leave out {given}")
     return start, end
+
+
+def positions_sql(mode, bin_size=15):
+    """SQL of each device's positions in the state's schema: DeviceId, Position (where the next run reads from: the measures', else
+    detector_health's), Measures_Position (the end of the bin of its last event in unmatched_events or sf_unmatched),
+    Health_Position (the end of detector_health's last bin)."""
+    b = f"INTERVAL '{int(bin_size)} minutes'"
+    held = []
+    if mode._exists('unmatched_events'):
+        held.append(f"SELECT DeviceId, TimeStamp::TIMESTAMP AS t FROM {mode.target('unmatched_events')} WHERE EventId = {LAST_EVENT}")
+    if mode._exists('sf_unmatched'):
+        held.append(f"SELECT DeviceId, TimeStamp::TIMESTAMP AS t FROM {mode.target('sf_unmatched')}")
+    parts = []
+    if held:
+        parts.append(f"SELECT DeviceId, time_bucket({b}, max(t)) + {b} AS m, NULL::TIMESTAMP AS h FROM ({' UNION ALL '.join(held)}) GROUP BY 1")
+    if mode._exists('health_state'):
+        parts.append(f"""SELECT DeviceId, NULL::TIMESTAMP AS m, max(TimeStamp)::TIMESTAMP AS h FROM {mode.target('health_state')}
+                         WHERE EventId = {HEALTH_BINS_THROUGH} AND DeviceId IS NOT NULL GROUP BY 1""")
+    if not parts:
+        return "SELECT NULL::BIGINT AS DeviceId, NULL::TIMESTAMP AS Position, NULL::TIMESTAMP AS Measures_Position, NULL::TIMESTAMP AS Health_Position WHERE false"
+    return f"""SELECT DeviceId, coalesce(max(m), max(h)) AS Position, max(m) AS Measures_Position, max(h) AS Health_Position
+               FROM ({' UNION ALL '.join(parts)}) GROUP BY 1"""
+
+
+def positions(conn, schema='atspm', bin_size=15):
+    """Each device's positions in a schema of the app's database, as a DataFrame: DeviceId, Position (a run reads its events from
+    here on), Measures_Position and Health_Position (the measures' and detector_health's). Events inserted later before a device's
+    Position are not read by a run: recalculate() that period. No state: no rows."""
+    mode = ConnMode.__new__(ConnMode)
+    mode.cursor, mode.schema = conn, schema
+    mode.app_db = conn.execute("SELECT current_database()").fetchall()[0][0]
+    return conn.execute(f"{positions_sql(mode, bin_size)} ORDER BY 1").df()
+
+
+MOVED_TABLES = ('unmatched_events', 'sf_unmatched', 'health_state', 'health_rows', 'health_ped_history')
+
+
+def move_state(conn, schema='atspm', *, unmatched_events=None, sf_unmatched=None, health_state=None, health_rows=None,
+               health_ped_history=None, replace=False, verbose=1):
+    """Moves state an app kept itself into the schema conn mode keeps it in, once, before the first conn run; conn runs then go on
+    as if it had always been there. Each argument is the state that table takes: a DataFrame, a path, glob or folder of Parquet or
+    CSV files (detector_health's saved health_rows, one file per run), or the name of a table or view of the app's database (an
+    app's own state tables). Leave out what you do not have. A health_state from before atspm-detector 2.2.0 is converted at the
+    first run. All in one transaction: a failure moves nothing. A table that already has rows raises unless replace=True.
+    Returns the rows moved per table."""
+    if not isinstance(schema, str) or not SCHEMA_NAME.fullmatch(schema) or schema.lower() in RESERVED_SCHEMAS:
+        raise ValueError(f"schema must be a plain name of a schema of its own, not {schema!r}")
+    given = {name: src for name, src in zip(MOVED_TABLES, (unmatched_events, sf_unmatched, health_state, health_rows, health_ped_history))
+             if src is not None}
+    mode = ConnMode.__new__(ConnMode)
+    mode.cursor, mode.schema = conn.cursor(), schema
+    mode.app_db = mode.cursor.execute("SELECT current_database()").fetchall()[0][0]
+    cursor, registered, moved = mode.cursor, [], {}
+    try:
+        sources = {}
+        for name, src in given.items():
+            if isinstance(src, str) and (os.path.isdir(src) or PATH_LIKE.search(src)):
+                path = os.path.join(src, '*.parquet') if os.path.isdir(src) else src
+                path = path.replace(os.sep, '/').replace("'", "''")
+                reader = 'read_csv_auto' if path.lower().endswith('.csv') else 'read_parquet'
+                sources[name] = f"{reader}('{path}', union_by_name = true)"
+            elif isinstance(src, str):
+                parts = [p.strip('"') for p in src.split('.')]
+                sources[name] = '.'.join(_quote_identifier(p) for p in parts)
+            else:
+                cursor.register(f'atspm_move_{name}', src)
+                registered.append(f'atspm_move_{name}')
+                sources[name] = f'atspm_move_{name}'
+        cursor.execute(f"CREATE SCHEMA IF NOT EXISTS {mode.schema_ref()}")
+        for name, ref in sources.items():
+            if mode._exists(name):
+                if not replace and cursor.execute(f"SELECT count(*) FROM {mode.target(name)}").fetchall()[0][0]:
+                    raise ValueError(f"{schema}.{name} already has rows: pass replace=True to replace them")
+            else:       # made before the transaction (see ConnMode.create_missing); a column of files that only ever held NULL is text
+                described = cursor.execute(f"DESCRIBE SELECT * FROM {ref}").fetchall()
+                columns = ', '.join(_quote_identifier(c) + ' ' + ('VARCHAR' if t.strip('"') == 'NULL' else t) for c, t, *_ in described)
+                cursor.execute(f"CREATE TABLE {mode.target(name)} ({columns})")
+        cursor.execute("BEGIN TRANSACTION")
+        try:
+            for name, ref in sources.items():
+                cursor.execute(f"DELETE FROM {mode.target(name)}")
+                cursor.execute(f"INSERT INTO {mode.target(name)} BY NAME SELECT * FROM {ref}")
+                moved[name] = cursor.execute(f"SELECT count(*) FROM {mode.target(name)}").fetchall()[0][0]
+            cursor.execute("COMMIT")
+        except Exception:
+            cursor.execute("ROLLBACK")
+            raise
+        for name, n in moved.items():
+            v_print(f"{schema}.{name}: {n} rows moved", verbose)
+        return moved
+    finally:
+        for name in registered:
+            cursor.unregister(name)
+        cursor.close()
 
 
 def check_no_conn_settings(settings):
@@ -68,13 +190,22 @@ def check_no_conn_settings(settings):
 class ConnMode:
     """What a processor needs to run on an app's connection: its cursor, the names it attached, and the app's tables."""
 
-    def __init__(self, app, start, end, devices, schema, verbose):
+    def __init__(self, app, start, end, devices, schema, verbose, output_schema=None, output_names=(), recalc=None):
         self.cursor = app.cursor()
         self.app_db = self.cursor.execute("SELECT current_database()").fetchall()[0][0]
         tag = os.urandom(6).hex()
         self.work_db, self.raw_store = f'atspm_work_{tag}', f'atspm_raw_{tag}'
         self.start, self.end, self.devices, self.schema, self.verbose = start, end, devices, schema, verbose
+        self.output_schema = output_schema or schema
+        self.output_names = {n.lower() for n in output_names}     # atspm's outputs, never read as the raw events or config
         self.devices_table = None
+        self.requested = None   # the devices the caller asked for (None: all)
+        self.more = False       # a device has more to read than max_hours let this run
+        self.dropped = {}       # output table -> rows left out for a NULL in a NOT NULL column
+        self.planned = []       # the devices this run reads
+        # recalculate(): {'lo': read from, 'caps': device -> read before, 'start', 'end': the rows written (end None: on to the
+        # end of the read), 'state': True when the read reaches the device's position and its state is rebuilt}. The state is not read.
+        self.recalc = recalc
         self.cursor.execute(f"ATTACH ':memory:' AS {self.work_db}; USE {self.work_db}")
 
     # ---- the app's tables
@@ -85,16 +216,18 @@ class ConnMode:
     def target(self, table):
         return self._quoted(self.schema, table)
 
-    def schema_ref(self):
-        return f'{_quote_identifier(self.app_db)}.{_quote_identifier(self.schema)}'
+    def schema_ref(self, schema=None):
+        return f'{_quote_identifier(self.app_db)}.{_quote_identifier(schema or self.schema)}'
 
     def _relations(self):
-        """(schema, name, columns) of each table and view of the app's database, but for the schemas atspm writes to."""
+        """(schema, name, columns) of each table and view of the app's database, but for the schemas atspm writes to and atspm's
+        outputs in the output schema."""
         rows = self.cursor.execute("""
             SELECT schema_name, table_name, list(column_name ORDER BY column_index)
             FROM duckdb_columns() WHERE database_name = ? GROUP BY ALL""", [self.app_db]).fetchall()
         ours = {s for s, t, cols in rows if t == 'unmatched_events' and 'IsValid' in cols}
-        return [(s, t, cols) for s, t, cols in rows if s not in ours and s != self.schema]
+        return [(s, t, cols) for s, t, cols in rows if s not in ours and s != self.schema
+                and not (s == self.output_schema and t.lower() in self.output_names)]
 
     def _named(self, name):
         """A table or view of the app's database by its name, as a TableSource; None if there is none."""
@@ -152,33 +285,135 @@ class ConnMode:
         return None
 
     def make_devices_table(self, raw):
-        """A temp table of the devices to run, in the type of the raw events' DeviceId. None: every device."""
+        """The devices the caller asked for (temp.atspm_requested, None: every device), and the name of the table of the devices this
+        run reads, made by make_plan at load()."""
+        self.devices_table = 'temp.atspm_devices'
         if self.devices is None:
-            return None
+            return self.devices_table
         if isinstance(raw, TableSource):
             columns = self.cursor.execute(f"DESCRIBE SELECT * FROM {raw.ref}").fetchall()
             device_type = next(t for c, t, *_ in columns if _COLUMN_VARIANTS.get(_normalize_column_name(c)) == 'DeviceId')
         else:
             device_type = 'VARCHAR' if isinstance(list(self.devices)[0], str) else 'BIGINT'
-        self.cursor.execute(f"CREATE OR REPLACE TEMP TABLE atspm_devices AS SELECT DISTINCT unnest(?::{device_type}[]) AS DeviceId",
+        self.cursor.execute(f"CREATE OR REPLACE TEMP TABLE atspm_requested AS SELECT DISTINCT unnest(?::{device_type}[]) AS DeviceId",
                             [list(self.devices)])
-        self.devices_table = 'temp.atspm_devices'
+        self.requested = 'temp.atspm_requested'
         return self.devices_table
 
-    def _exists(self, table):
+    def _raw_columns(self, raw):
+        """The raw events' source as SQL and its DeviceId and TimeStamp columns, quoted."""
+        from .data_loader import (_get_columns_from_dataframe_like, _get_columns_from_path, _get_columns_from_relation, _quote_path,
+                                  _resolve_canonical_columns, _strip_wrapping_quotes)
+        if isinstance(raw, TableSource):
+            ref, columns = raw.ref, _get_columns_from_relation(self.cursor, raw.ref)
+        elif isinstance(raw, str):
+            path = _strip_wrapping_quotes(raw)
+            ref, columns = _quote_path(path), _get_columns_from_path(self.cursor, path)
+        else:
+            self.cursor.register('atspm_raw_frame', raw)
+            ref, columns = 'atspm_raw_frame', _get_columns_from_dataframe_like(raw)
+        found = _resolve_canonical_columns(columns, 'raw_data')
+        return ref, _quote_identifier(found['DeviceId']), _quote_identifier(found['TimeStamp'])
+
+    def make_plan(self, raw, start, end, bin_size, max_hours=None):
+        """temp.atspm_plan (atspm_dev, atspm_lo, atspm_hi, atspm_more): each device's events to read, atspm_lo <= TimeStamp < atspm_hi,
+        and temp.atspm_devices of those devices. Returns (lowest atspm_lo, highest atspm_hi), None when no device has anything new."""
+        ref, dev, stamp = self._raw_columns(raw)
+        self.convert_legacy_health_state()
+        b = f"INTERVAL '{int(bin_size)} minutes'"
+        self.cursor.execute(f"CREATE OR REPLACE TEMP TABLE atspm_positions AS {positions_sql(self, bin_size)}")
+        asked = f" AND {dev} IN (SELECT DeviceId FROM {self.requested})" if self.requested else ''
+        asked_p = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.requested})" if self.requested else ''
+        # The events looked through for each device's last event: from start, else (once there is state) the SCAN_DAYS before end, so a
+        # run every 15 minutes does not read all history, nor a long-silent device's weeks of everyone's events. A device found there
+        # with no state starts at its first event, however old.
+        known = self.cursor.execute(f"SELECT count(*) FROM temp.atspm_positions{asked_p}").fetchall()[0][0]
+        floor = start if start is not None else (end - pd.Timedelta(days=SCAN_DAYS) if known else None)
+        if self.recalc is not None:     # every device read from the recalculation's start less its lead-in, with no state
+            floor = self.recalc['lo']
+            self.cursor.execute(f"UPDATE temp.atspm_positions SET Position = TIMESTAMP '{floor}'")
+            self.cursor.execute(f"""INSERT INTO temp.atspm_positions (DeviceId, Position) SELECT DeviceId, TIMESTAMP '{floor}'
+                                    FROM {self.requested} WHERE DeviceId NOT IN (SELECT DeviceId FROM temp.atspm_positions)""")
+        since = '' if floor is None else f" AND {stamp} >= TIMESTAMP '{floor}'"
+        self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_seen AS SELECT {dev} AS DeviceId, min({stamp})::TIMESTAMP AS a,
+            max({stamp})::TIMESTAMP AS z FROM {ref} WHERE {stamp} IS NOT NULL{since}{asked} GROUP BY 1""")
+        if start is None and floor is not None and self.recalc is None:     # a device seen for the first time starts at its first event, however old
+            self.cursor.execute(f"""UPDATE temp.atspm_seen s SET a = f.a FROM (
+                SELECT {dev} AS DeviceId, min({stamp})::TIMESTAMP AS a FROM {ref}
+                WHERE {dev} IN (SELECT DeviceId FROM temp.atspm_seen WHERE DeviceId NOT IN (SELECT DeviceId FROM temp.atspm_positions)) GROUP BY 1) f
+                WHERE f.DeviceId = s.DeviceId""")
+        cap = '' if max_hours is None else f"INTERVAL ({int(max_hours * 60)}) MINUTE"
+        hi = f"least(hi0, lo + {cap})" if cap else 'hi0'
+        more = f"hi0 > lo + {cap}" if cap else 'false'
+        start_sql = 'NULL::TIMESTAMP' if start is None else f"TIMESTAMP '{start}'"
+        self.cursor.execute(f"""CREATE OR REPLACE TEMP TABLE atspm_plan AS
+            WITH d AS (SELECT s.DeviceId, coalesce(p.Position, {start_sql}, time_bucket({b}, s.a)) AS lo,
+                              least(TIMESTAMP '{end}', time_bucket({b}, s.z + INTERVAL 1 SECOND)) AS hi0
+                       FROM temp.atspm_seen s LEFT JOIN temp.atspm_positions p ON p.DeviceId = s.DeviceId)
+            SELECT DeviceId AS atspm_dev, lo AS atspm_lo, {hi} AS atspm_hi, {more} AS atspm_more FROM d WHERE lo < hi0""")
+        if self.recalc is not None:     # each device's read stops at its cap
+            caps = pd.DataFrame({'DeviceId': list(self.recalc['caps']), 'Cap': [pd.Timestamp(t) for t in self.recalc['caps'].values()]})
+            self.cursor.register('atspm_caps_in', caps)
+            self.cursor.execute("""UPDATE temp.atspm_plan p SET atspm_hi = least(p.atspm_hi, c.Cap) FROM atspm_caps_in c
+                                    WHERE CAST(c.DeviceId AS VARCHAR) = CAST(p.atspm_dev AS VARCHAR)""")
+            self.cursor.unregister('atspm_caps_in')
+            self.cursor.execute("DELETE FROM temp.atspm_plan WHERE atspm_hi <= atspm_lo")
+        # One part reads the devices whose reads end at the same bin, the earliest first: every device of a part has its events up to
+        # that bin, where its results stop (results_end.sql). The others are read by run()'s next parts.
+        groups = self.cursor.execute("SELECT count(DISTINCT atspm_hi) FROM temp.atspm_plan").fetchall()[0][0]
+        self.cursor.execute("DELETE FROM temp.atspm_plan WHERE atspm_hi > (SELECT min(atspm_hi) FROM temp.atspm_plan)")
+        self.cursor.execute("CREATE OR REPLACE TEMP TABLE atspm_devices AS SELECT atspm_dev AS DeviceId FROM temp.atspm_plan")
+        lo, hi, n, more = self.cursor.execute("SELECT min(atspm_lo), max(atspm_hi), count(*), bool_or(atspm_more) FROM temp.atspm_plan").fetchall()[0]
+        self.more = bool(more) or groups > 1
+        self.planned = [r[0] for r in self.cursor.execute("SELECT DeviceId FROM temp.atspm_devices").fetchall()]
+        v_print(f"{n} devices with new events", self.verbose, 2)
+        return None if n == 0 else (pd.Timestamp(lo), pd.Timestamp(hi))
+
+    def convert_legacy_health_state(self):
+        """A health_state written by atspm-detector before 2.2.0 holds one set of markers for all signals (rows with no DeviceId): each
+        of its signals takes them, which is where each one was, as atspm-detector converts a state it is given."""
+        if not self._exists('health_state'):
+            return
+        hs = self.target('health_state')
+        if not self.cursor.execute(f"SELECT count(*) FROM {hs} WHERE DeviceId IS NULL").fetchall()[0][0]:
+            return
+        markers = ', '.join(str(m) for m in HEALTH_MARKERS)
+        self.cursor.execute("BEGIN TRANSACTION")
+        try:
+            self.cursor.execute(f"""INSERT INTO {hs} BY NAME SELECT g.TimeStamp, d.DeviceId, g.EventId,
+                    CASE WHEN g.EventId = {HEALTH_MARKERS[3]} THEN 1 ELSE 0 END AS Parameter, g.Value
+                FROM (SELECT * FROM {hs} WHERE DeviceId IS NULL AND EventId IN ({markers})) g
+                CROSS JOIN (SELECT DISTINCT DeviceId FROM {hs} WHERE DeviceId IS NOT NULL) d
+                WHERE g.EventId = {HEALTH_MARKERS[3]}
+                   OR d.DeviceId NOT IN (SELECT DeviceId FROM {hs} WHERE EventId = g.EventId AND DeviceId IS NOT NULL)""")
+            self.cursor.execute(f"DELETE FROM {hs} WHERE DeviceId IS NULL")
+            self.cursor.execute("COMMIT")
+        except Exception:
+            self.cursor.execute("ROLLBACK")
+            raise
+        v_print("health_state from before atspm-detector 2.2.0 converted to one state per signal", self.verbose)
+
+    def _exists(self, table, schema=None):
         return self.cursor.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = ? AND schema_name = ? AND table_name = ?",
-                                   [self.app_db, self.schema, table]).fetchall()[0][0] > 0
+                                   [self.app_db, schema or self.schema, table]).fetchall()[0][0] > 0
 
     def state(self, table):
         """Last run's state of the devices to run, or '' for a first run."""
-        if not self._exists(table):
+        if not self._exists(table) or self.recalc is not None:
             return ''
         devices = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})" if self.devices_table else ''
         return TableSource(f"(SELECT * FROM {self.target(table)}{devices})", f'{self.schema}.{table}')
 
     def relation(self, table):
-        """A relation on the cursor of a table of the schema, for atspm-detector; None if there is none."""
-        return self.cursor.sql(f"SELECT * FROM {self.target(table)}") if self._exists(table) else None
+        """A relation on the cursor of the rows of the devices to run in a table of the schema, for atspm-detector; None if there is none."""
+        if not self._exists(table) or self.recalc is not None:
+            return None
+        devices = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})" if self.devices_table else ''
+        return self.cursor.sql(f"SELECT * FROM {self.target(table)}{devices}")
+
+    def health_through(self):
+        """Each device's events are all in up to the end of its read (atspm_hi), for detector_health's complete_through."""
+        return self.cursor.sql("SELECT atspm_dev AS DeviceId, atspm_hi AS Through FROM temp.atspm_plan")
 
     # ---- the commit
 
@@ -198,10 +433,55 @@ class ConnMode:
                 self.cursor.execute(f"ALTER TABLE {target} ADD COLUMN {_quote_identifier(column)} {column_type}")
         return target
 
-    def append(self, table):
-        columns = {r[0] for r in self.cursor.execute(f"DESCRIBE {_quote_identifier(table)}").fetchall()}
-        order = next((f' ORDER BY {c}' for c in ('TimeStamp', 'StartTime') if c in columns), '')
-        self.cursor.execute(f"INSERT INTO {self._ensure(table)} BY NAME SELECT * FROM {_quote_identifier(table)}{order}")
+    def create_missing(self, state_tables, outputs=()):
+        """The schemas and the tables the run will write, made empty before the run's transaction. DuckDB 2.0.0 reads a table created and
+        filled with a row group or more (122,880 rows) in one transaction as empty on that connection until a CHECKPOINT; a table made
+        beforehand and filled in the transaction reads right. A run that then fails leaves such a table empty, which reads as none."""
+        for schema, tables in ((self.schema, state_tables), (self.output_schema, outputs)):
+            self.cursor.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema_ref(schema)}")
+            for table in tables:
+                if not self._exists(table, schema):
+                    self.cursor.execute(f"CREATE TABLE {self._quoted(schema, table)} AS SELECT * FROM {_quote_identifier(table)} LIMIT 0")
+
+    def append(self, table, state=False):
+        """An output into its table of the output schema, by name and cast to the table's types (see the module docstring); state=True:
+        history into the state's schema."""
+        schema = self.schema if state else self.output_schema
+        target = self._ensure(table) if schema == self.schema else self._quoted(schema, table)
+        mine = self.cursor.execute(f"DESCRIBE {_quote_identifier(table)}").fetchall()
+        theirs = self.cursor.execute("""SELECT column_name, data_type, is_nullable, column_default IS NOT NULL FROM duckdb_columns()
+            WHERE database_name = ? AND schema_name = ? AND table_name = ? ORDER BY column_index""", [self.app_db, schema, table]).fetchall()
+        types = {c.lower(): t for c, t, *_ in mine}
+        have = {c.lower(): (c, t, nullable, default) for c, t, nullable, default in theirs}
+        left_out = [c for c, *_ in mine if c.lower() not in have]
+        if left_out:
+            v_print(f"{schema}.{table} has no columns {left_out}: they are not written", self.verbose)
+        needed = [c for c, _, nullable, default in theirs if not nullable and not default and c.lower() not in types]
+        if needed:
+            raise ValueError(f"{schema}.{table} needs columns {needed} that atspm's {table} does not have")
+        columns, values = [], []
+        for c, _, *_ in mine:
+            if c.lower() not in have:
+                continue
+            name, target_type, _, _ = have[c.lower()]
+            value = _quote_identifier(c)
+            if types[c.lower()].upper() in FLOAT_TYPES:
+                value = f"CASE WHEN isnan({value}) THEN NULL ELSE {value} END"
+            columns.append(_quote_identifier(name))
+            values.append(f"CAST({value} AS {target_type}) AS {_quote_identifier(name)}")
+        if not columns:
+            return
+        order = next((f' ORDER BY {_quote_identifier(have[c.lower()][0])}' for c in ('TimeStamp', 'StartTime') if c.lower() in types and c.lower() in have), '')
+        rows = f"SELECT {', '.join(values)} FROM {_quote_identifier(table)}"
+        not_null = [_quote_identifier(have[c.lower()][0]) for c, *_ in mine if c.lower() in have and not have[c.lower()][2]]
+        if not_null:
+            ok = ' AND '.join(f"{c} IS NOT NULL" for c in not_null)
+            dropped = self.cursor.execute(f"SELECT count(*) FROM ({rows}) WHERE NOT ({ok})").fetchall()[0][0]
+            if dropped:
+                self.dropped[table] = self.dropped.get(table, 0) + dropped
+                v_print(f"{schema}.{table}: {dropped} rows left out with NULL in a NOT NULL column", self.verbose)
+            rows = f"SELECT * FROM ({rows}) WHERE {ok}"
+        self.cursor.execute(f"INSERT INTO {target} ({', '.join(columns)}) SELECT * FROM ({rows}){order}")
 
     def replace_state(self, table):
         target = self._ensure(table)
@@ -209,10 +489,54 @@ class ConnMode:
         self.cursor.execute(f"DELETE FROM {target}{devices}")
         self.cursor.execute(f"INSERT INTO {target} BY NAME SELECT * FROM {_quote_identifier(table)}")
 
+    def _recalc_time(self, table):
+        """A table's time column for recalculate(): its TimeStamp, else its StartTime (timeline's intervals by their start)."""
+        columns = {r[0].lower(): r[0] for r in self.cursor.execute(f"DESCRIBE {_quote_identifier(table)}").fetchall()}
+        time = next((columns[c] for c in ('timestamp', 'starttime') if c in columns), None)
+        return time if time is not None and 'deviceid' in columns else None
+
+    def _window(self, column):
+        start, end = self.recalc['start'], self.recalc['end']
+        return f"{column} >= TIMESTAMP '{start}'" + ('' if end is None else f" AND {column} < TIMESTAMP '{end}'")
+
+    def recalc_keep_window(self, tables):
+        """recalculate(): the outputs keep only rows in the recalculation's window (before the transaction: it writes the work database)."""
+        for table in tables:
+            time = self._recalc_time(table)
+            if time is not None:
+                t = _quote_identifier(time)
+                self.cursor.execute(f"DELETE FROM {_quote_identifier(table)} WHERE {t} IS NULL OR NOT ({self._window(t)})")
+
+    def recalc_clear_window(self, tables):
+        """recalculate(): the app's rows of its devices in the window are deleted, on the run's transaction."""
+        for table in tables:
+            time = self._recalc_time(table)
+            if time is None or not self._exists(table, self.output_schema):
+                continue
+            theirs = {r[0].lower(): r[0] for r in self.cursor.execute("""SELECT column_name FROM duckdb_columns()
+                WHERE database_name = ? AND schema_name = ? AND table_name = ?""", [self.app_db, self.output_schema, table]).fetchall()}
+            if time.lower() in theirs and 'deviceid' in theirs:
+                t, d = _quote_identifier(theirs[time.lower()]), _quote_identifier(theirs['deviceid'])
+                self.cursor.execute(f"""DELETE FROM {self._quoted(self.output_schema, table)} WHERE {self._window(t)}
+                    AND CAST({d} AS VARCHAR) IN (SELECT CAST(DeviceId AS VARCHAR) FROM {self.devices_table})""")
+
+    def drop_device_history(self, tables):
+        """recalculate() rebuilding a state: the devices' old detector_health history goes, on the run's transaction."""
+        for table in tables:
+            if self._exists(table):
+                self.cursor.execute(f"DELETE FROM {self.target(table)} WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})")
+
     def keep_listed_history(self):
-        """health_rows of the runs health_state lists, as a whole-day check reads only those."""
+        """health_rows of the runs health_state lists for their signal, as a whole-day check reads only those."""
         self.cursor.execute(f"""DELETE FROM {self.target(HISTORY_TABLE)}
-            WHERE Run NOT IN (SELECT Value::BIGINT FROM {self.target('health_state')} WHERE EventId = {HEALTH_RUN_ID})""")
+            WHERE (DeviceId, Run) NOT IN (SELECT DeviceId, Value::BIGINT FROM {self.target('health_state')} WHERE EventId = {HEALTH_RUN_ID})""")
+
+    def keep_recent_ped_history(self, days):
+        """health_ped_history of the last `days` before each signal's last bin (the look-back and the window); the rest is deleted."""
+        self.cursor.execute(f"""DELETE FROM {self.target(PED_HISTORY_TABLE)} USING (
+            SELECT DeviceId, max(TimeStamp) - INTERVAL ({int(days)}) DAY AS cut FROM {self.target('health_state')}
+            WHERE EventId = {HEALTH_BINS_THROUGH} GROUP BY 1) c
+            WHERE {PED_HISTORY_TABLE}.DeviceId = c.DeviceId AND {PED_HISTORY_TABLE}.TimeStamp < c.cut""")
 
     # ---- leaving
 

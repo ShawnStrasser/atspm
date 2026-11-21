@@ -122,7 +122,8 @@ def test_a4_state_through_a_csv_path(tmp_path):
   _save_run(chunks[0], _params(state='', history=str(rows)), out, output_format='csv')
   os.replace(out / 'health_state.csv', state)
   _save_run(chunks[1], _params(state=str(state), history=str(rows)), out, output_format='csv')
-  assert (pd.read_csv(state)['EventId'] == 9602).sum() == 1
+  marks = pd.read_csv(state).query('EventId == 9602')       # one per signal
+  assert marks['DeviceId'].is_unique and len(marks) == RAW['DeviceId'].nunique()
 
 
 def test_a4_no_store_or_temp_table_stays_behind():
@@ -267,31 +268,40 @@ def test_a8_a_failed_run_leaves_nothing_on_the_connection_and_its_retry_equals_a
   _same(retry['health_state'].query('EventId != 9605'), clean['health_state'].query('EventId != 9605'))
 
 
-# ---- one run: every update passes upto, and the log shows what it held back
+# ---- one run: each signal judged at its own times; now leaves out a clock running ahead, and the log shows it
 
-def test_a_wrong_clock_is_held_back_and_logged_and_does_not_move_the_others(capsys):
+def test_a_wrong_clock_is_held_back_with_now_and_logged_and_does_not_move_the_others(capsys):
   wrong = RAW[RAW['DeviceId'] == 454].assign(TimeStamp=lambda f: f['TimeStamp'] + pd.DateOffset(years=1))
   others = RAW[RAW['DeviceId'] != 454]
   with SignalDataProcessor(raw_data=pd.concat([others, wrong]), bin_size=15, verbose=1,
-                           aggregations=[_params(findings=True)]) as p:
+                           aggregations=[_params(findings=True, now=END)]) as p:
     p.load()
     p.aggregate()
     bad = p.conn.execute("SELECT * FROM detector_health_findings").df()
-  assert re.search(f"signal 454: [0-9]+ events stamped at or after {END}", capsys.readouterr().out)
+  assert re.search(f"signal 454: {len(wrong.drop_duplicates())} events stamped at or after {END + pd.Timedelta(hours=1)}", capsys.readouterr().out)
   assert (bad['TimeStamp'] == END).all()
   _same(bad, _run(others, _params(findings=True))['detector_health_findings'])
 
 
-def test_a_clock_a_little_ahead_keeps_its_rows(capsys):
+def test_without_now_a_wrong_clock_moves_only_its_own_signal():
+  wrong = RAW[RAW['DeviceId'] == 454].assign(TimeStamp=lambda f: f['TimeStamp'] + pd.DateOffset(years=1))
+  others = RAW[RAW['DeviceId'] != 454]
+  got = _run(pd.concat([others, wrong]), _params(findings=True))['detector_health_findings']
+  _same(got[got['DeviceId'] != 454], _run(others, _params(findings=True))['detector_health_findings'])
+  assert (got.loc[got['DeviceId'] == 454, 'TimeStamp'] == END + pd.DateOffset(years=1)).all()
+
+
+def test_a_clock_a_little_ahead_keeps_its_rows_and_its_own_end(capsys):
   chunk = _chunks(15)[0]
   ahead = chunk.assign(TimeStamp=chunk['TimeStamp'].where(chunk['DeviceId'] != 454, chunk['TimeStamp'] + pd.Timedelta(minutes=5)))
   with SignalDataProcessor(raw_data=ahead, bin_size=15, verbose=1,
-                           aggregations=[_params(findings=True)]) as p:
+                           aggregations=[_params(findings=True, now=START + pd.Timedelta(minutes=15))]) as p:
     p.load()
     p.aggregate()
-    judged = p.conn.execute("SELECT DISTINCT TimeStamp FROM detector_health_findings").fetchall()
+    judged = dict(p.conn.execute("SELECT DeviceId, max(TimeStamp) FROM detector_health_findings GROUP BY 1").fetchall())
   assert 'events stamped' not in capsys.readouterr().out
-  assert judged == [(pd.Timestamp('2024-05-13 15:30:00').to_pydatetime(),)]
+  assert judged[454] == pd.Timestamp('2024-05-13 15:30:00').to_pydatetime()
+  assert {t for d, t in judged.items() if d != 454} == {pd.Timestamp('2024-05-13 15:15:00').to_pydatetime()}
 
 
 # ---- an empty run and a state
@@ -311,8 +321,8 @@ def test_an_empty_run_keeps_the_state_and_writes_all_columns(tmp_path):
   history = str(tmp_path / 'rows')
   first = _run(_chunks(15)[0], _params(state='', history=history))
   out = _run(EMPTY, _params(state=first['health_state'], history=history))
-  assert set(out) == {'detector_health', 'health_state', 'health_rows'}
-  assert len(out['detector_health']) == 0 and len(out['health_rows']) == 0
+  assert set(out) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history'}
+  assert len(out['detector_health']) == 0 and len(out['health_rows']) == 0 and len(out['health_ped_history']) == 0
   assert list(out['health_rows'].columns) == list(first['health_rows'].columns) and len(first['health_rows'].columns) == 50
   _same(out['health_state'], first['health_state'])
 
@@ -322,7 +332,7 @@ def test_a_missing_state_path_raises_and_empty_text_is_a_first_run(tmp_path):
   for raw in (_chunks(15)[0], EMPTY):
     with pytest.raises(FileNotFoundError, match="Pass state '' only for a first run"):
       _run(raw, _params(state=gone, history=str(tmp_path / 'rows')))
-  assert set(_run(_chunks(15)[0], _params(state='', history=str(tmp_path / 'rows')))) == {'detector_health', 'health_state', 'health_rows'}
+  assert set(_run(_chunks(15)[0], _params(state='', history=str(tmp_path / 'rows')))) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history'}
 
 
 def test_a_state_needs_15_minute_bins(tmp_path):
