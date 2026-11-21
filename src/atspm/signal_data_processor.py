@@ -1195,7 +1195,8 @@ class SignalDataProcessor:
         if self._conn_mode is None:
             return {}
         mode = self._conn_mode
-        self._plan = mode.make_plan(self.raw_data, self.start, self.end, getattr(self, 'bin_size', 15), self.max_hours)
+        self._plan = mode.make_plan(self.raw_data, self.start, self.end, getattr(self, 'bin_size', 15), self.max_hours,
+                                    new_days=(self.unmatched_event_settings or {}).get('max_days_old', 14))
         lo, hi = self._plan or (None, None)
         return {'devices_table': mode.devices_table, 'raw_store': mode.raw_store, 'plan': ('temp.atspm_plan', lo, hi)}
 
