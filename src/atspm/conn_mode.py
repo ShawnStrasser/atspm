@@ -395,11 +395,11 @@ class ConnMode:
                               least(TIMESTAMP '{end}', time_bucket({b}, s.z + INTERVAL 1 SECOND)) AS hi0
                        FROM temp.atspm_seen s LEFT JOIN temp.atspm_positions p ON p.DeviceId = s.DeviceId)
             SELECT DeviceId AS atspm_dev, lo AS atspm_lo, {hi} AS atspm_hi, {more} AS atspm_more FROM d WHERE lo < hi0""")
-        if self.fresh:     # each device's read stops at its cap
-            caps = pd.DataFrame({'DeviceId': list(self.recalc['caps']), 'Cap': [pd.Timestamp(t) for t in self.recalc['caps'].values()]})
+        if self.recalc is not None and self.recalc.get('caps'):     # each device's read stops at its cap (ids as the caller gave them)
+            caps = pd.DataFrame({'DeviceId': [str(d) for d in self.recalc['caps']], 'Cap': [pd.Timestamp(t) for t in self.recalc['caps'].values()]})
             self.cursor.register('atspm_caps_in', caps)
             self.cursor.execute("""UPDATE temp.atspm_plan p SET atspm_hi = least(p.atspm_hi, c.Cap) FROM atspm_caps_in c
-                                    WHERE c.DeviceId = p.atspm_dev""")
+                                    WHERE c.DeviceId = CAST(p.atspm_dev AS VARCHAR)""")
             self.cursor.unregister('atspm_caps_in')
             self.cursor.execute("DELETE FROM temp.atspm_plan WHERE atspm_hi <= atspm_lo")
         # One part reads the devices whose reads end at the same bin, the earliest first: every device of a part has its events up to

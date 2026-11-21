@@ -859,15 +859,19 @@ def test_recalculating_into_the_apps_own_tables_and_in_parts():
         _same(app.execute(f"SELECT * FROM main.{name}").df(), clean.execute(f"SELECT * FROM main.{name}").df(), name)
 
 
-@pytest.mark.parametrize('period', ['reaching', 'inside', 'all'])
+@pytest.mark.parametrize('period', ['reaching', 'inside', 'all', 'text ids', 'open at the lead-out'])
 def test_a_recalculation_in_parts_writes_every_table_once(one_run, period):
-    """Parts of a recalculation reaching the position used to write the later parts' intervals (timeline) a second time."""
+    """A recalculation in parts equals one run, every table. Parts reaching the position used to write the later parts' intervals
+    (timeline) a second time; ids as text for a numeric DeviceId used to run the first part over and over."""
     from src.atspm import recalculate
     app = _one_run_app()
-    device = DEVICES[0]
+    device = str(DEVICES[0]) if period == 'text ids' else DEVICES[0]
     a, b = {'reaching': (START + pd.Timedelta(hours=1), END), 'inside': (START + pd.Timedelta(minutes=30), END - pd.Timedelta(minutes=30)),
-            'all': (START, END)}[period]
-    result = recalculate(app, [device], a, b, aggregations=_aggregations(), max_hours=0.5, lead_out_hours=0.25, **SETTINGS)
+            'all': (START, END), 'text ids': (START + pd.Timedelta(minutes=30), END),
+            'open at the lead-out': (START + pd.Timedelta(minutes=30), END - pd.Timedelta(hours=1))}[period]
+    # with no lead-out every cycle and interval open at the period's end used to lose its row: the read goes on to its close
+    lead_out = 0 if period == 'open at the lead-out' else 0.25
+    result = recalculate(app, [device], a, b, aggregations=_aggregations(), max_hours=0.5, lead_out_hours=lead_out, **SETTINGS)
     assert result.dropped_rows == {}
     got = app_tables(app)
     assert set(got) == set(one_run)

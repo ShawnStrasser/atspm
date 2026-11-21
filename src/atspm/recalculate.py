@@ -8,14 +8,16 @@ of those devices there, with the state in the same transaction:
 - A period that reaches a device's position (end at or after it, or a device with no state): the read goes on to end, the rows from
   start on are replaced (all deleted by the first part, so the rows match the state each part commits) and the device's state is
   rebuilt there, so later runs go on from it.
-- A period inside the history: the read goes lead_out_hours (0.5) past end, so the period's last bins are whole. The state stays as
-  it is. The parts form one chain with a state of its own (a schema of the run's, dropped at the end), as a catch-up does, so the
+- A period inside the history: the read goes lead_out_hours (0.5) past end, so the period's last bins are whole, and on, a lead-out
+  twice as long each time, while the chain's state holds a cycle, interval or bin from the period still open (never past the
+  device's position, where its live state holds what is open). The state stays as it is. The parts form one chain with a state of its own (a schema of the run's, dropped at the end), as a catch-up does, so the
   lead-in is read once before the first part and the lead-out once after the last. Each part replaces the bins it writes, and the
   intervals (timeline) that end inside its read; an interval that has not ended where the last read stops keeps its row.
 - detector_health: live health writes nothing before a signal's first whole day (since its first event). A device the period reaches
   that has had no such check (an upload under a day with no events before it) is judged as one window with no state at its end,
   as a run without conn judges it: its bins in the period and the findings of the window. Its health state is then removed, so its
-  health starts again at the next run and no later check judges the period again.
+  health starts again at the next run and no later check judges the period again. Each window is read whole (not in parts of
+  max_hours): with max_hours, in batches of as many devices as would read max_hours each.
 Intervals that started before start keep their rows. Each part reads at most max_hours (the first also its lead-in, the last its
 lead-out) and is committed on its own."""
 import os
@@ -82,22 +84,28 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
         while more:     # the rest of their way to end goes on from the state just rebuilt, still writing only rows from start on
             more = part(SignalDataProcessor(**common, devices=done, end=end, max_hours=max_hours,
                                              _recalc={'start': start, 'end': None, 'state': True, 'fresh': False}))[1]
-        left = [d for d in left if d not in done]
+        left = _without(left, done)
         v_print(f"recalculate: devices {done} rebuilt from {start}", verbose)
 
     # live health writes nothing before a signal's first whole day: a short period with no events before it (an upload under a day)
     # is judged instead as one window with no state, at its end, as a run without conn judges it; its health starts again at the
     # next run, so no later check judges that period again
     if health is not None and reaching:
-        left = _not_yet_judged(conn, schema, reaching)
+        unjudged = _not_yet_judged(conn, schema, reaching)
         judge = dict(common, aggregations=[a for a in aggregations if a['name'] == 'detector_health'])
-        while left:
-            done, _ = part(SignalDataProcessor(**judge, devices=left, end=end, _recalc={
-                'lo': start - lead_in, 'caps': {d: end for d in left}, 'start': start, 'end': None, 'state': False,
-                'clear': (start, None), 'judge': True}))
-            if not done:
-                break
-            left = [d for d in left if d not in done]
+        # each window is judged whole, in one read: with max_hours, as many devices at once as read max_hours each (signals are
+        # judged each on its own, so the batches do not change the rows)
+        hours = (end - start) / pd.Timedelta(hours=1)
+        size = max(1, len(unjudged) if not max_hours or hours <= max_hours else int(len(unjudged) * max_hours // hours))
+        for at in range(0, len(unjudged), size):
+            left = unjudged[at:at + size]
+            while left:
+                done, _ = part(SignalDataProcessor(**judge, devices=left, end=end, _recalc={
+                    'lo': start - lead_in, 'caps': {d: end for d in left}, 'start': start, 'end': None, 'state': False,
+                    'clear': (start, None), 'judge': True}))
+                if not done:
+                    break
+                left = _without(left, done)
 
     # inside the history: one chain of parts carrying a state of their own (a schema dropped at the end), so the lead-in is read once
     # before the first part and the lead-out once after the last; the devices' own state is left alone
@@ -108,26 +116,67 @@ def recalculate(conn, devices, start, end, *, aggregations, schema='atspm', outp
         width = pd.Timedelta(hours=max_hours).ceil(step) if max_hours else reach - start
         edges = sorted(set([e for e in pd.date_range(start, reach, freq=width) if e < reach] + [reach]))
         chain = dict(common, schema=f"atspm_recalc_{os.urandom(4).hex()}", output_schema=output_schema or schema)
+        # no part reads past a device's position: what is still open there, its live state holds and a later run writes
+        held = {str(d): pos[str(d)] for d in inside}
         try:
             left, first = list(inside), edges[1]
             while left:     # the first part, from start less the lead-in, with no state
                 done, _ = part(SignalDataProcessor(**chain, devices=left, end=first, _recalc={
-                    'lo': start - lead_in, 'caps': {d: first for d in left}, 'start': start, 'end': end, 'state': True,
+                    'lo': start - lead_in, 'caps': {d: min(first, held[str(d)]) for d in left}, 'start': start, 'end': end, 'state': True,
                     'clear': (start, first)}))
                 if not done:
                     break
-                left = [d for d in left if d not in done]
-            for a, b in zip(edges[1:-1], edges[2:]):      # the next parts go on from the chain's state
-                more = True
-                while more:
-                    done, more = part(SignalDataProcessor(**chain, devices=inside, end=b, _recalc={
-                        'start': start, 'end': end, 'state': True, 'fresh': False, 'clear': (a, b)}))
-                    if not done:
-                        break
+                left = _without(left, done)
+            spans = list(zip(edges[1:-1], edges[2:]))
+            out = pd.Timedelta(hours=lead_out_hours).ceil(step) or step
+            while True:
+                for a, b in spans:      # the next parts go on from the chain's state
+                    more = True
+                    while more:
+                        done, more = part(SignalDataProcessor(**chain, devices=inside, end=b, _recalc={
+                            'start': start, 'end': end, 'state': True, 'fresh': False, 'clear': (a, b),
+                            'caps': {d: min(b, held[str(d)]) for d in inside}}))
+                        if not done:
+                            break
+                # a cycle or interval that started in the period and is still open at the lead-out writes its rows when it closes:
+                # read on, a lead-out twice as long each time, to its close or the device's position
+                a = spans[-1][1] if spans else first
+                waiting = [d for d in _still_open(conn, chain['schema'], inside, start, end) if held[str(d)] > a]
+                if not waiting:
+                    break
+                inside = waiting
+                b = min(a + out, max(held[str(d)] for d in waiting))
+                spans, out = [(a, b)], min(out * 2, width) if max_hours else out * 2
         finally:
             with conn.cursor() as cursor:
                 cursor.execute(f'DROP SCHEMA IF EXISTS "{chain["schema"]}" CASCADE')
     return Recalculated(reaching + behind, dropped)
+
+
+# What the chain's state keeps that is not a cycle, interval or bin still to write: each device's last event (936), ped press (937),
+# next ped bin and last activity (944, 945), last phase call (955), each detector's last actuation (956), each phase's last green,
+# yellow and red end (966 to 968), coordination's plan, cycle and offset (931 to 934) and has_data's memory (970 to 999)
+MEMORY = (936, 937, 944, 945, 955, 956, 966, 967, 968, 931, 932, 933, 934)
+
+
+def _still_open(conn, schema, devices, start, end):
+    """The devices whose chain state holds something from the period still open: a cycle, interval or bin a later read writes."""
+    with conn.cursor() as cursor:
+        tables = [r[0] for r in cursor.execute("""SELECT table_name FROM duckdb_tables() WHERE database_name = current_database()
+            AND schema_name = ? AND table_name IN ('unmatched_events', 'sf_unmatched')""", [schema]).fetchall()]
+        if not tables:
+            return []
+        rows = ' UNION '.join(f"""SELECT CAST(DeviceId AS VARCHAR) FROM "{schema}"."{t}" WHERE TimeStamp >= TIMESTAMP '{start}'
+            AND TimeStamp < TIMESTAMP '{end}' AND EventId NOT IN ({', '.join(map(str, MEMORY))}) AND NOT (EventId BETWEEN 970 AND 999)"""
+                              for t in tables)
+        found = {r[0] for r in cursor.execute(rows).fetchall()}
+    return [d for d in devices if str(d) in found]
+
+
+def _without(devices, done):
+    """The devices not read yet: those read come back in the app's DeviceId type, which a caller's ids need not have ('1001', 1001)."""
+    read = {str(d) for d in done}
+    return [d for d in devices if str(d) not in read]
 
 
 def _not_yet_judged(conn, schema, devices):
