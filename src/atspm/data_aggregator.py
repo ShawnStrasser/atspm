@@ -126,7 +126,7 @@ def aggregate_data(conn, aggregation_name, to_sql, **kwargs):
     # Only save state if running incrementally (unmatched_events table exists)
     if aggregation_name == 'coordination_agg' and kwargs.get('incremental_run', False):
         # The last value of each over every event the device has had, not just its finished bins: the bin a later run finishes
-        # takes it. Stamped with the device's last event (a device with none in this run keeps its state as it was).
+        # takes it. A 0 is kept too: a cycle length of 0 is known, where none carried is NULL. Stamped with the device's last event (a device with none in this run keeps its state as it was).
         previous = kwargs.get('coord_state_found', False)
         sources = {
             931: "SELECT StartTime AS t, DeviceId, EventValue AS v FROM timeline WHERE EventClass = 'Pattern Change'",
@@ -141,8 +141,7 @@ def aggregate_data(conn, aggregation_name, to_sql, **kwargs):
             SELECT COALESCE(l.Last_Event, MAX(s.t)) AS TimeStamp, s.DeviceId, {code} AS EventId, LAST(s.v ORDER BY s.t, s.v) AS Parameter, TRUE AS IsValid
             FROM ({source}{old}) s
             LEFT JOIN (SELECT DeviceId, MAX(TimeStamp) AS Last_Event FROM {kwargs['from_table']} GROUP BY 1) l ON l.DeviceId = s.DeviceId
-            GROUP BY s.DeviceId, l.Last_Event
-            HAVING LAST(s.v ORDER BY s.t, s.v) != 0;
+            GROUP BY s.DeviceId, l.Last_Event;
             """
 
     try:

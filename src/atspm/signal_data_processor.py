@@ -1191,10 +1191,21 @@ class SignalDataProcessor:
             if 'split_failures' in names:
                 settings['split_fail_df_or_path'] = mode.state('sf_unmatched')
             actuations = next((a for a in getattr(self, 'aggregations', []) if a['name'] == 'actuations'), None)
-            if mode.fresh and actuations and actuations['params'].get('fill_in_missing'):
-                # a recalculation starts with no state, but actuations' zeros need each detector's last actuation before it
-                settings['df_or_path'] = mode.known_detectors(self.raw_data, recalc['lo'],
-                                                              actuations['params'].get('known_detectors_max_days_old', 2))
+            zeros = bool(actuations and actuations['params'].get('fill_in_missing'))
+            coordinated = bool(names & {'coordination_agg', 'phase_wait'})
+            # a read that rebuilds the devices' state (reaching their position) keeps what is still open in it from before the read
+            rebuild = bool(mode.fresh and recalc.get('state') and recalc.get('open_after') is not None)
+            if mode.fresh:
+                # a recalculation starts with no state, but actuations' zeros need each detector's last actuation before it,
+                # coordination_agg and phase_wait the pattern and cycle length in force when it starts, and ped its inputs
+                settings['df_or_path'] = mode.fresh_state(
+                    self.raw_data, recalc['lo'],
+                    detector_days=actuations['params'].get('known_detectors_max_days_old', 2) if zeros else None,
+                    coordination_days=settings['max_days_old'] if coordinated else None,
+                    ped_days=settings['max_days_old'] if 'ped' in names else None,
+                    open_before=rebuild)
+                if rebuild and 'split_failures' in names:
+                    settings['split_fail_df_or_path'] = mode.open_before('sf_unmatched', recalc['lo'])
             self.unmatched_event_settings = settings
             for agg in getattr(self, 'aggregations', []):
                 if agg['name'] == 'detector_health' and recalc is not None and recalc.get('judge'):

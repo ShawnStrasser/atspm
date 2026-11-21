@@ -879,6 +879,55 @@ def test_a_recalculation_in_parts_writes_every_table_once(one_run, period):
         _same(got[name], frame, name)
 
 
+def _with_plans():
+    """The test log with timing plans: a pattern, cycle length and offset set ten minutes in, and a new pattern and cycle length
+    stamped a tenth of a second before 16:30 (an instant whose 60 s cushion runs past a period ending there)."""
+    rows = []
+    for device in DEVICES:
+        rows += [(START + pd.Timedelta(minutes=10), device, 131, 5), (START + pd.Timedelta(minutes=10), device, 132, 110),
+                 (START + pd.Timedelta(minutes=10), device, 133, 7),
+                 (START + pd.Timedelta(minutes=90, seconds=-0.1), device, 131, 6), (START + pd.Timedelta(minutes=90, seconds=-0.1), device, 132, 120)]
+    plans = pd.DataFrame(rows, columns=['TimeStamp', 'DeviceId', 'EventId', 'Parameter']).astype(RAW.dtypes.to_dict())
+    return pd.concat([RAW, plans], ignore_index=True).sort_values('TimeStamp', kind='stable').reset_index(drop=True)
+
+
+@pytest.mark.parametrize('period', ['hours after the last pattern', 'reaching the end', 'ending at a pattern change'])
+def test_a_recalculation_at_timing_plan_edges_equals_one_run(period):
+    """A period starting more than the lead-in after the last pattern and cycle length events used to read them as 0 in
+    coordination_agg (and phase_wait), and ped lost its quiet inputs; one reaching the end also lost an interval still open that
+    started before the lead-in (227's ped clearance at 16:25); one ending a tenth of a second after a pattern change lost the
+    change in timeline."""
+    from src.atspm import recalculate
+    raw = _with_plans()
+    app = _arrived_app(raw)
+    SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), **SETTINGS).run()
+    before = app_tables(app)
+    t = before['timeline']
+    assert len(t[t.EventClass == 'Pattern Change']) == 2 * len(DEVICES)
+    a, b = {'hours after the last pattern': (START + pd.Timedelta(minutes=150), START + pd.Timedelta(minutes=165)),
+            'reaching the end': (START + pd.Timedelta(minutes=165), END),
+            'ending at a pattern change': (START + pd.Timedelta(minutes=30), START + pd.Timedelta(minutes=90))}[period]
+    recalculate(app, DEVICES[:2], a, b, aggregations=_aggregations(), max_hours=0.5, **SETTINGS)
+    got = app_tables(app)
+    for name, frame in before.items():
+        _same(got[name], frame, name)
+
+
+def test_a_cycle_length_not_known_yet_is_null():
+    """Before a device's first cycle length event (here or carried) its CycleLength is NULL, not 0; with no 316 at all, so is
+    ActualCycleLength. A cycle length of 0 that is known stays 0."""
+    raw = RAW[~RAW.EventId.isin([132, 316])]
+    plans = [(START + pd.Timedelta(minutes=50), d, 132, 110) for d in DEVICES] + [(START + pd.Timedelta(minutes=95), d, 132, 0) for d in DEVICES]
+    raw = pd.concat([raw, pd.DataFrame(plans, columns=['TimeStamp', 'DeviceId', 'EventId', 'Parameter']).astype(RAW.dtypes.to_dict())])
+    app = _arrived_app(raw)
+    SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), **SETTINGS).run()
+    c = app.execute("SELECT * FROM atspm.coordination_agg").df()
+    early, late = c.TimeStamp < START + pd.Timedelta(minutes=45), c.TimeStamp >= START + pd.Timedelta(minutes=105)
+    assert early.any() and late.any() and c[early].CycleLength.isna().all() and c.ActualCycleLength.isna().all()
+    assert (c[(c.TimeStamp >= START + pd.Timedelta(minutes=60)) & (c.TimeStamp < START + pd.Timedelta(minutes=90))].CycleLength == 110).all()
+    assert (c[late].CycleLength == 0).all()
+
+
 def test_a_recalculation_in_parts_sums_the_rows_left_out(one_run):
     from src.atspm import recalculate
     app = app_database(decoys=False)

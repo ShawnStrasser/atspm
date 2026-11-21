@@ -8,7 +8,8 @@
 -- 316: Actual Cycle Length (Parameter = actual cycle length in seconds)
 -- 318: Actual Cycle Offset (Parameter = actual offset in seconds)
 --
--- Note: 316 and 318 events may not be present in all systems. If missing, values will be null/zero.
+-- Note: 316 and 318 events may not be present in all systems. A CycleLength or ActualCycleLength not known yet (no event
+-- before the bin, here or carried) is NULL, not 0; Pattern and ActualOffset read 0.
 -- Note: When multiple events occur at the same timestamp, the highest value is used as tie-breaker for determinism.
 -- 
 -- Incremental Processing:
@@ -120,14 +121,8 @@ filled AS (
             LAST_VALUE(Pattern IGNORE NULLS) OVER (PARTITION BY DeviceId ORDER BY TimeStamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
             0
         )::INT16 AS Pattern,
-        COALESCE(
-            LAST_VALUE(CycleLength IGNORE NULLS) OVER (PARTITION BY DeviceId ORDER BY TimeStamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
-            0
-        )::INT16 AS CycleLength,
-        COALESCE(
-            LAST_VALUE(ActualCycleLength IGNORE NULLS) OVER (PARTITION BY DeviceId ORDER BY TimeStamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
-            0
-        )::INT16 AS ActualCycleLength,
+        LAST_VALUE(CycleLength IGNORE NULLS) OVER (PARTITION BY DeviceId ORDER BY TimeStamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::INT16 AS CycleLength,
+        LAST_VALUE(ActualCycleLength IGNORE NULLS) OVER (PARTITION BY DeviceId ORDER BY TimeStamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::INT16 AS ActualCycleLength,
         COALESCE(
             LAST_VALUE(ActualOffset IGNORE NULLS) OVER (PARTITION BY DeviceId ORDER BY TimeStamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
             0

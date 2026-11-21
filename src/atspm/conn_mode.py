@@ -22,7 +22,7 @@ import re
 import pandas as pd
 
 from .data_loader import TableSource, _COLUMN_VARIANTS, _normalize_column_name, _quote_identifier
-from .utils import v_print
+from .utils import STATE_EVENT_IDS, v_print
 
 CONN_SETTINGS = ('start', 'end', 'devices', 'schema', 'output_schema', 'max_hours')
 NOT_IN_CONN_MODE = ('output_dir', 'output_to_separate_folders', 'output_format', 'output_file_prefix', 'to_sql')
@@ -455,15 +455,55 @@ class ConnMode:
         devices = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})" if self.devices_table else ''
         return self.cursor.sql(f"SELECT * FROM {self.target(table)}{devices}")
 
-    def known_detectors(self, raw, before, days):
-        """recalculate(): a state holding only each detector's last actuation (956) in the days before its read, for actuations'
-        fill_in_missing, as the runs that wrote the rows had it."""
+    def fresh_state(self, raw, before, detector_days=None, coordination_days=None, ped_days=None, open_before=False):
+        """recalculate(): the state a read with no state starts from, as the runs that wrote the rows had it: each detector's last
+        actuation (956) in the detector_days before its read, for actuations' fill_in_missing, and each device's last pattern,
+        cycle length, actual cycle length and actual offset (931 to 934, from events 131, 132, 316 and 318) in the
+        coordination_days before it, for coordination_agg and phase_wait; and each ped input active in the ped_days before it, with its
+        last activity (945), its next bin at the read's start (944) and its last press (937), so ped goes on through its quiet bins and
+        counts its first press as it did. None: left out. open_before (a read that rebuilds the devices' state): with the rows of
+        their state from before the read still open (see open_before), so an interval that started before the lead-in is not lost.
+        '' when there is nothing."""
         ref, dev, stamp = self._raw_columns(raw)
         event, parameter = _quote_identifier(self.raw_found['EventId']), _quote_identifier(self.raw_found['Parameter'])
-        lo = pd.Timestamp(before) - pd.Timedelta(days=days)
-        return TableSource(f"""(SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, 956::SMALLINT AS EventId, {parameter}::SMALLINT AS Parameter,
-            TRUE AS IsValid FROM {ref} WHERE {event} = 82 AND {stamp} >= TIMESTAMP '{lo}' AND {stamp} < TIMESTAMP '{pd.Timestamp(before)}'
-            AND {dev} IN (SELECT DeviceId FROM {self.devices_table}) GROUP BY {dev}, {parameter})""", 'known detectors')
+        before = pd.Timestamp(before)
+        mine = f"AND {stamp} < TIMESTAMP '{before}' AND {dev} IN (SELECT DeviceId FROM {self.devices_table})"
+        parts = []
+        if detector_days is not None:
+            parts.append(f"""SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, 956::SMALLINT AS EventId, {parameter}::SMALLINT AS Parameter,
+                TRUE AS IsValid FROM {ref} WHERE {event} = 82 AND {stamp} >= TIMESTAMP '{before - pd.Timedelta(days=detector_days)}' {mine}
+                GROUP BY {dev}, {parameter}""")
+        if coordination_days is not None:
+            # as coordination_agg keeps them: the last value of each, by time and then the highest (a 0 too)
+            parts.append(f"""SELECT TimeStamp, DeviceId, EventId, Parameter, TRUE AS IsValid FROM (
+                SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId,
+                       (CASE {event} WHEN 131 THEN 931 WHEN 132 THEN 932 WHEN 316 THEN 933 ELSE 934 END)::SMALLINT AS EventId,
+                       arg_max({parameter}, ({stamp}, {parameter}))::SMALLINT AS Parameter
+                FROM {ref} WHERE {event} IN (131, 132, 316, 318) AND {stamp} >= TIMESTAMP '{before - pd.Timedelta(days=coordination_days)}' {mine}
+                GROUP BY {dev}, {event})""")
+        if ped_days is not None:
+            inputs = f"""SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, {parameter}::SMALLINT AS Parameter FROM {ref}
+                WHERE {event} IN (21, 67, 90) AND {stamp} >= TIMESTAMP '{before - pd.Timedelta(days=ped_days)}' {mine} GROUP BY {dev}, {parameter}"""
+            parts.append(f"""SELECT TimeStamp, DeviceId, 945::SMALLINT AS EventId, Parameter, TRUE AS IsValid FROM ({inputs})
+                UNION ALL SELECT TIMESTAMP '{before}', DeviceId, 944::SMALLINT, Parameter, TRUE FROM ({inputs})
+                UNION ALL SELECT max({stamp})::TIMESTAMP, {dev}, 937::SMALLINT, {parameter}::SMALLINT, TRUE FROM {ref}
+                WHERE {event} = 90 AND {stamp} >= TIMESTAMP '{before - pd.Timedelta(days=ped_days)}' {mine} GROUP BY {dev}, {parameter}""")
+        if open_before and self._exists('unmatched_events'):
+            parts.append(f"""SELECT TimeStamp, DeviceId, EventId, Parameter, IsValid FROM {self.target('unmatched_events')}
+                WHERE TimeStamp < TIMESTAMP '{before}' AND EventId NOT {STATE_EVENT_IDS}
+                AND DeviceId IN (SELECT DeviceId FROM {self.devices_table})""")
+        if not parts:
+            return ''
+        return TableSource('(' + ' UNION ALL '.join(parts) + ')', 'state before the read')
+
+    def open_before(self, table, before):
+        """recalculate() rebuilding the devices' state: the rows of their state in this table from before the read (an interval or
+        cycle still open that started before the lead-in, which the read cannot see start), carried into the rebuilt state as one
+        run would have them; '' when there are none."""
+        if not self._exists(table):
+            return ''
+        return TableSource(f"""(SELECT * FROM {self.target(table)} WHERE TimeStamp < TIMESTAMP '{pd.Timestamp(before)}'
+            AND DeviceId IN (SELECT DeviceId FROM {self.devices_table}))""", f'{self.schema}.{table} before the read')
 
     def health_through(self):
         """Each device's events are all in up to the end of its read (atspm_hi), for detector_health's complete_through."""
@@ -580,12 +620,15 @@ class ConnMode:
             t, d = _quote_identifier(time), _quote_identifier(theirs['deviceid'][0])
             mine = f"{d} IN (SELECT DeviceId FROM {self.devices_table})"
             if 'endtime' in theirs:
-                # Intervals by their end: each part takes the rows that end inside its read (after the device's atspm_lo, the end
+                # Intervals by their end (an instant by its stamp): each part takes the rows that end inside its read (after the device's atspm_lo, the end
                 # of the part before; the first part, all) and keeps those ending past it, which a later part writes again or, past
                 # the last read, the read cannot know. A part's own rows end by its read, so no later part deletes them.
                 # 'open_after': a read that goes on to the state (reaching the position) deletes every row up to there at once,
                 # so the app's rows match the state it commits at each part.
                 e = _quote_identifier(theirs['endtime'][0])
+                if 'eventclass' in theirs:      # an instant's end is only its cushion: the part that reads its stamp writes it
+                    from .signal_data_processor import INSTANT_EVENT_CLASSES
+                    e = f"(CASE WHEN {_quote_identifier(theirs['eventclass'][0])} IN {INSTANT_EVENT_CLASSES} THEN {t} ELSE {e} END)"
                 plan = f"(SELECT p.{{}} FROM temp.atspm_plan p WHERE p.atspm_dev = {d})"
                 upto = (f"TIMESTAMP '{self.recalc['open_after']}'" if self.recalc.get('open_after') is not None
                         else plan.format('atspm_hi'))
