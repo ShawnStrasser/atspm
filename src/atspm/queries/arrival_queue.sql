@@ -54,21 +54,40 @@ queue_results AS (SELECT * FROM _arrival_queue),
 
 -- Each vehicle in the window of the first service that ends at or after its arrival. Served: that green began within
 -- 10 minutes of it. A vehicle with no green that soon is not queued.
+-- The window is the first to end at or after the arrival in one sort of the phase's vehicles and windows (a vehicle before
+-- a window that ends as it arrives), not an ASOF join: DuckDB runs that as a nested loop over every vehicle and window of
+-- the phase when it expects few vehicles, and here it expects a few dozen (17 s on a week of a busy signal, not 0.1 s). No
+-- two windows of a phase end together, so it is the window the ASOF join finds.
 queue_cars AS (
-    SELECT a.DeviceId, a.Detector, a.Phase, a.On_Time, a.Queue_Time, a.Sat, a.Unresolved,
-        c.Lanes, c.Storage,
-        w.Green, w.Service_Start, w.Service_End,
-        w.Green IS NOT NULL AND w.Green <= a.Queue_Time + INTERVAL 600 SECOND AS Served,
-        a.Queue_Time < w.Service_Start AS Before_Service
-    FROM (SELECT * FROM arrivals WHERE Modelled) a
-    JOIN advance_detectors c
-        ON a.DeviceId = c.DeviceId
-       AND a.Detector = c.Parameter
-       AND a.Phase = c.Phase
-    ASOF LEFT JOIN queue_windows w
-        ON a.DeviceId = w.DeviceId
-       AND a.Phase = w.Phase
-       AND a.Queue_Time <= w.Window_End
+    SELECT DeviceId, Detector, Phase, On_Time, Queue_Time, Sat, Unresolved, Lanes, Storage,
+        Found.Green AS Green, Found.Service_Start AS Service_Start, Found.Service_End AS Service_End,
+        Found.Green IS NOT NULL AND Found.Green <= Queue_Time + INTERVAL 600 SECOND AS Served,
+        Queue_Time < Found.Service_Start AS Before_Service
+    FROM (
+        SELECT *,
+            FIRST_VALUE(Service IGNORE NULLS) OVER (
+                PARTITION BY DeviceId, Phase ORDER BY Sort_Time, Is_Window
+                ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+            ) AS Found
+        FROM (
+            SELECT a.DeviceId, a.Detector, a.Phase, a.On_Time, a.Queue_Time, a.Sat, a.Unresolved,
+                c.Lanes, c.Storage,
+                a.Queue_Time AS Sort_Time,
+                FALSE AS Is_Window
+            FROM (SELECT * FROM arrivals WHERE Modelled) a
+            JOIN advance_detectors c
+                ON a.DeviceId = c.DeviceId
+               AND a.Detector = c.Parameter
+               AND a.Phase = c.Phase
+            UNION ALL BY NAME
+            SELECT DeviceId, Phase,
+                Window_End AS Sort_Time,
+                TRUE AS Is_Window,
+                {'Green': Green, 'Service_Start': Service_Start, 'Service_End': Service_End} AS Service
+            FROM queue_windows
+        )
+    )
+    WHERE NOT Is_Window
 ),
 
 -- Each green's cars in arrival order, in one window order throughout (a green's served cars, or its unserved ones):

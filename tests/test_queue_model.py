@@ -12,6 +12,8 @@ out and takes the flag alone.
 
 The times here are seconds from T0. Green begins at 60 s (service from 65 s), yellow at 100 s, red clearance at 104 s.
 """
+import json
+
 import duckdb
 import pandas as pd
 import pytest
@@ -134,6 +136,46 @@ def test_each_green_is_its_own_queue():
     signal = SIGNAL + [at(160, 1), at(200, 8), at(204, 10)]
     events = frame(*signal, *cars(*[20 + 3 * i for i in range(12)], 170), *END_OF_BIN)
     assert on_green(events, config(300)) == (13, 1)
+
+
+DELAY_MODEL = {'name': 'approach_delay', 'params': {'latency_offset_seconds': 0, 'queue_model': True}}
+
+
+@pytest.mark.parametrize('on, wait', [(101.0, 0.0), (101.5, 101.5)])
+def test_a_car_arriving_as_service_ends_is_served_by_that_green_and_one_after_by_the_next(on, wait):
+    # Service of the green at 60 s ends at 103 s. With a travel time of 2 s the car on at 101 s arrives at 103 s and leaves at
+    # once; the one on at 101.5 s arrives after it and waits for the next service, from 205 s. Both reach the bar on yellow.
+    events = frame(*SIGNAL, at(200, 1), at(240, 8), at(244, 10), *cars(on), *END_OF_BIN)
+    out = process(events, config(100, travel_time=2.0), [DELAY_MODEL])['approach_delay']
+    assert len(out) == 1 and float(out.Delay_Seconds[0]) == 0
+    assert float(out.Queue_Delay_Seconds[0]) == pytest.approx(wait)
+
+
+def _joins(node):
+    yield node
+    for child in node.get('children', []):
+        yield from _joins(child)
+
+
+@pytest.mark.parametrize('name', ['arrival_on_green', 'approach_delay'])
+def test_each_cars_service_is_found_without_a_join_on_its_arrival(name):
+    # An ASOF join there ran as a nested loop over every car and window of the phase when DuckDB expected few cars: 17 s for a
+    # week of a busy signal. Nothing in the plan joins on the arrival now.
+    events, detectors = real()
+    with SignalDataProcessor(to_sql=True, bin_size=15, verbose=0, aggregations=[{'name': name, 'params': {'latency_offset_seconds': 0, 'queue_model': True}}]) as p:
+        p.aggregate()
+        query = p.sql_queries[name]
+    connection = duckdb.connect()
+    connection.register('events_frame', events)
+    connection.register('config_frame', detectors)
+    connection.execute('CREATE TABLE raw_data AS SELECT * FROM events_frame')
+    connection.execute("""CREATE TABLE detector_config AS SELECT *, NULL::DOUBLE AS LatencyCorrection, NULL::VARCHAR AS Lanes,
+        NULL::DOUBLE AS TravelTime, NULL::DOUBLE AS RedDepartures FROM config_frame""")
+    select = query[query.index(' AS ', query.index(f'TABLE {name}')) + 4:]
+    plan = json.loads(connection.execute(f'EXPLAIN (FORMAT JSON) {select}').fetchall()[0][1])
+    joins = [n for root in plan for n in _joins(root) if 'JOIN' in n.get('name', '')]
+    assert joins
+    assert not [n for n in joins if 'Queue_Time' in json.dumps(n.get('extra_info', {}))]
 
 
 def test_the_flag_still_counts_and_the_model_adds_to_it():

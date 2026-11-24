@@ -39,6 +39,7 @@ A live run, a catch-up and a recalculation of the same period now give the same 
 - **A NULL `DeviceId` in the events or the positions** no longer gives a NULL position that cost new devices their backlog.
 - **`positions()` reads on a cursor of its own**, leaving a result pending on the caller's connection. `detector_health`'s judging store has a name of its own each run, and a run detaches atspm-detector's live stores only if it attached them.
 - **`has_data` counts each signal's events from its own first bin not written**, not the latest of any signal's: a signal behind the others in an incremental run lost its events before the others' bin.
+- **The Queue Model no longer runs a nested loop over every car and green.** DuckDB ran its ASOF join of each car to its green as a nested loop when it expected few cars, often for one signal: `arrival_on_green` and `approach_delay` took 17 s each on a week of a busy signal (2.2 million events), now 0.5 s and 1.2 s, with the same rows.
 
 ### Version 3.1.0 (November 19, 2026)
 
