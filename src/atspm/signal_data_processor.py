@@ -991,6 +991,9 @@ class SignalDataProcessor:
                     self.event_gap_schedule = _event_gap_schedule(
                         params.pop('max_event_gap_seconds', DEFAULT_MAX_EVENT_GAP_SECONDS))
                     params['event_gap_schedule'] = self.event_gap_schedule
+                    # Ped delay reads ped buttons (Function 'Ped') from detector_config when there is one
+                    params['ped_config'] = self._table_exists('detector_config') if not self.to_sql else \
+                        getattr(self, 'detector_config', None) is not None
 
                 #######################
                 ### Pedestrian ###

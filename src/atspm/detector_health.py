@@ -80,7 +80,8 @@ def _register_detectors(conn, detectors):
     if detectors is None:
         if not _has_table(conn, 'detector_config'):
             raise ValueError("detector_health needs a 'detectors' parameter or a detector_config")
-        # A detector with several rows takes its lowest phase
+        # A detector with several rows takes its lowest phase. Ped buttons ('Ped', 'Ped_Overlap') are ped inputs, whose numbers
+        # may equal a vehicle detector's, so they are left out.
         conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE {DETECTORS} AS
             SELECT DeviceId, Detector, phase,
@@ -88,7 +89,9 @@ def _register_detectors(conn, detectors):
                    1 AS lanes, configured_function
             FROM (SELECT DeviceId, Parameter AS Detector, min(Phase) AS phase,
                          arg_min(Function, (Phase, Function)) AS configured_function
-                  FROM detector_config GROUP BY DeviceId, Parameter)
+                  FROM detector_config
+                  WHERE COALESCE(Function, '') NOT IN ('Ped', 'Ped_Overlap')
+                  GROUP BY DeviceId, Parameter)
         """)
         return
     if isinstance(detectors, str):

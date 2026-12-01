@@ -70,11 +70,12 @@
 WITH
 -- Most of what timeline reads is rare, and each of those reads would otherwise scan every event looking for its few.
 -- They share one read here. The common events, phase states and calls, are read where needed. Detector on and off
--- (81, 82) are not used at all, and event ids above 218 are vendor-specific except for the synthetic ones below.
+-- (81, 82) are not used at all, and event ids above 218 are vendor-specific except for the synthetic ones below and 905, a configured press still
+-- waiting for its walk at the end of the last run (see PedDelay1).
 UncommonEvents AS MATERIALIZED
 	(
 	SELECT * FROM {{from_table}}
-	WHERE EventId <= 218 AND EventId NOT IN (1, 7, 8, 9, 10, 11, 43, 44, 81, 82)
+	WHERE (EventId <= 218 AND EventId NOT IN (1, 7, 8, 9, 10, 11, 43, 44, 81, 82)) OR EventId = 905
 	),
 -- Paired event macros
 {{ paired_event('AdvanceWarningOverlap', 71, 72) }},
@@ -415,29 +416,63 @@ Fault AS
 	WHERE EventID IN (84, 85, 86, 87, 88) 
 	   OR (EventId = 83 AND NextEventId = 83)
 	),
+-- Ped delay runs from the ped call to the walk (21) of its phase. A call counts when it is the first since the last
+-- flashing don't walk (22): a call during the walk is served by it, and a second call before the walk adds nothing.
+-- The call is the Ped Call Registered event (45), whose Parameter is the phase. The controller logs it about a tenth of
+-- a second after the press that places a new call, and not for a press on a call already in. A signal with ped
+-- buttons in detector_config (Function 'Ped', with a Phase) uses its button presses (90) instead, each on the phase(s)
+-- its button is configured to; a press on an unconfigured button there is not a call. A press still waiting at the end
+-- of the run is kept for the next run as 905 with the phase, so a button on two phases, one of which has walked, does not
+-- start a second wait on that phase.
+-- A call in the same tenth as a walk sorts before it: the controller logs the call before answering it. A call in the
+-- same tenth as a 22 sorts after it and waits for the next walk. A press (90) in the same tenth as a walk or a 22 sorts
+-- after it, as a press during that service: of about 21,000 first presses followed by a walk within a second, 9 were in
+-- the same tenth, 620 a tenth before and about 19,000 two or three tenths before.
+{%- if ped_config %}
+PedButtons AS
+	(
+	SELECT DISTINCT DeviceId, Parameter AS Button, Phase
+	FROM detector_config
+	WHERE Function = 'Ped' AND Phase IS NOT NULL
+	),
+{%- endif %}
 PedDelay1 AS /* intermediate step */
 (
-	-- A press in the same tenth as a walk (21) or the start of flashing don't walk (22) sorts after it, so it counts as
-	-- a press during that service and not as one the service answered. The controller takes at least a tenth of a second
-	-- to answer: of about 21,000 first presses followed by a walk within a second, 9 were in the same tenth, 620 a tenth
-	-- before and about 19,000 two or three tenths before. A press after 22 waits for the next walk.
 	SELECT *,
-		LAG(EventId) OVER (PARTITION BY DeviceID, Parameter ORDER BY TimeStamp, EventId) AS PrevEvent,
+		LAG(EventId) OVER (PARTITION BY DeviceID, Parameter ORDER BY TimeStamp, TieOrder) AS PrevEvent,
 		MIN(CASE WHEN EventId IN (21,22) THEN TimeStamp END)
-		OVER (PARTITION BY DeviceID, Parameter 
-				ORDER BY TimeStamp, EventId 
+		OVER (PARTITION BY DeviceID, Parameter
+				ORDER BY TimeStamp, TieOrder
 				ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS WalkStart
-	FROM UncommonEvents
-	WHERE EventId IN (90, 21, 22)
+	FROM (
+	SELECT *, CASE EventId WHEN 22 THEN 0 WHEN 45 THEN 1 WHEN 21 THEN 2 ELSE 3 END AS TieOrder
+	FROM (
+		SELECT TimeStamp, DeviceID, EventId, Parameter
+		FROM UncommonEvents
+		WHERE EventId IN (21, 22)
+		   OR (EventId = 45{% if ped_config %} AND DeviceID NOT IN (SELECT DeviceId FROM PedButtons){% endif %})
+		{%- if ped_config %}
+		UNION ALL
+		SELECT r.TimeStamp, r.DeviceID, r.EventId, b.Phase AS Parameter
+		FROM UncommonEvents r
+		JOIN PedButtons b ON r.DeviceID = b.DeviceId AND r.Parameter = b.Button
+		WHERE r.EventId = 90
+		{%- endif %}
+		UNION ALL
+		SELECT TimeStamp, DeviceID, 90 AS EventId, Parameter
+		FROM UncommonEvents
+		WHERE EventId = 905
+	)
+	)
 	),
 PedDelay AS (
 	SELECT TimeStamp AS StartTime,
 			DeviceID,
-			EventId,
+			CASE WHEN EventId = 90 AND WalkStart IS NULL THEN 905 ELSE EventId END AS EventId,
 			Parameter,
 			WalkStart AS EndTime, TRUE AS IsValid
 	FROM PedDelay1
-	WHERE EventId = 90 AND (PrevEvent=22 OR PrevEvent IS NULL OR WalkStart IS NULL)
+	WHERE EventId IN (45, 90) AND (PrevEvent=22 OR PrevEvent IS NULL OR WalkStart IS NULL)
 	),
 --Unmatched eventid 90 is accounted for above, 21 is covered by Ped Services, but 22 is not covered by any other event
 --so this is just to capture the unmatched event 22 for incremental processing
@@ -568,6 +603,8 @@ categories AS (
     (55, 'Advance Warning Phase'),
     (71, 'Advance Warning Overlap'),
     (90, 'Ped Delay'),
+    (45, 'Ped Delay'),
+    (905, 'Ped Delay'),
     (61, 'Overlap Green'),
     (62, 'Overlap Trail Green'),
     (63, 'Overlap Yellow'),

@@ -84,7 +84,10 @@ def aggregate_data(conn, aggregation_name, to_sql, **kwargs):
         if live_mode:
             # In live mode, keep incomplete rows in timeline output by assigning a common EndTime:
             # end of the bin containing max raw_data timestamp (floor + one bin).
+            # A flashing don't walk (22) with no walk after it is kept only for the next run's ped delay: it is not a wait,
+            # so it is not shown.
             query += f"""
+            DELETE FROM timeline WHERE EndTime IS NULL AND EventId = 22;
             WITH live_cutoff AS (
                 SELECT
                     TIME_BUCKET(INTERVAL '{kwargs['bin_size']} minutes', MAX(TimeStamp))

@@ -38,21 +38,37 @@ def order(request):
     return request.param
 
 
+def test_call_in_the_tenth_of_a_walk_is_answered_by_it(order):
+    # 45 sorts before 21: the controller logs the call before it answers it
+    rows = [(1, 21, 2), (8, 22, 2), (60, 45, 2), (60, 21, 2), (67, 22, 2)]
+    assert intervals(run(rows, order, [TIMELINE], 'timeline'), 'Ped Delay') == [(60, 60)]
+
+
+def test_call_in_the_tenth_of_flashing_dont_walk_waits_for_the_next_walk(order):
+    # 22 sorts before 45, so this call waits for the next walk
+    rows = [(1, 45, 2), (2, 21, 2), (8, 22, 2), (8, 45, 2), (60, 21, 2), (67, 22, 2)]
+    assert intervals(run(rows, order, [TIMELINE], 'timeline'), 'Ped Delay') == [(1, 2), (8, 60)]
+
+
+# With ped buttons in detector_config the presses (90) are the calls, each on its button's phase
+PED_BUTTON = pd.DataFrame({'DeviceId': ['A'], 'Phase': [2], 'Parameter': [2], 'Function': ['Ped']})
+
+
 def test_press_in_the_tenth_of_a_walk_is_not_a_delay(order):
     # 21 sorts before 90, so the press is one made during the walk, not one the walk answered in no time
     rows = [(1, 21, 2), (8, 22, 2), (60, 21, 2), (60, 90, 2), (67, 22, 2)]
-    assert intervals(run(rows, order, [TIMELINE], 'timeline'), 'Ped Delay') == []
+    assert intervals(run(rows, order, [TIMELINE], 'timeline', config=PED_BUTTON), 'Ped Delay') == []
 
 
 def test_press_in_the_tenth_of_a_walk_leaves_the_press_before_it(order):
     rows = [(1, 21, 2), (8, 22, 2), (40, 90, 2), (60, 21, 2), (60, 90, 2), (67, 22, 2)]
-    assert intervals(run(rows, order, [TIMELINE], 'timeline'), 'Ped Delay') == [(40, 60)]
+    assert intervals(run(rows, order, [TIMELINE], 'timeline', config=PED_BUTTON), 'Ped Delay') == [(40, 60)]
 
 
 def test_press_in_the_tenth_of_flashing_dont_walk_waits_for_the_next_walk(order):
     # 22 sorts before 90, so this press starts a wait instead of being served by the 22 beside it
     rows = [(1, 90, 2), (2, 21, 2), (8, 22, 2), (8, 90, 2), (60, 21, 2), (67, 22, 2)]
-    timeline = run(rows, order, [TIMELINE], 'timeline')
+    timeline = run(rows, order, [TIMELINE], 'timeline', config=PED_BUTTON)
     assert intervals(timeline, 'Ped Delay') == [(1, 2), (8, 60)]
 
 

@@ -1,5 +1,15 @@
 # Release Notes
 
+### Unreleased
+
+#### Breaking Changes:
+
+- **Ped delay starts at the ped call (45) instead of the button press (90).** The press's `Parameter` is the ped input, which was read as the phase, so where a button calls a phase of another number its presses never met a walk, and a button that calls two phases gave a wait on one. 45 is logged by the controller with the phase, about a tenth of a second after a press that places a new call. Over 7 days of 990 ODOT signals the two agree within a second on 478,504 waits; 45 adds the second phase of a button on two (16,351 waits at 47 signals) and the waits of buttons numbered apart from their phase (4,799 at 28 signals), and 90 had 727 waits a week where the controller placed a call with no press, and 150 where no call was logged. Raw data must now include 45.
+- **Ped buttons in `detector_config` keep the press as the call.** A signal with rows of `Function` `Ped` times its waits from the press on each phase its button is configured to, and reads no 45. A press still waiting at the end of a run is carried as synthetic `EventId` 905 with its phase. `detector_health` without `detectors` leaves `Ped` and `Ped_Overlap` rows out, since a ped input's number may equal a detector's.
+
+#### Fixes:
+
+- **`live=True` no longer shows a flashing don't walk with no walk after it as an invalid ped delay.** That row is kept for the next run only; it was shown as a `Ped Delay` from the flashing don't walk to the end of the data.
 ### Version 3.2.0 (November 20, 2026)
 
 Every measure's rows are unchanged, but for `has_data`'s and `coordination_agg`'s fixes below. Needs `atspm-detector` 2.2.0.

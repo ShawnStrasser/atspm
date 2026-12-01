@@ -217,8 +217,10 @@ def test_a7_detector_config_fallback(monkeypatch):
     return real_update(con, events, detectors, **kwargs)
   monkeypatch.setattr(H, 'update', spy)
   first = CONFIG.sort_values(['DeviceId', 'Parameter', 'Phase']).iloc[0]
-  config = pd.concat([CONFIG, pd.DataFrame({'DeviceId': [first.DeviceId], 'Phase': [first.Phase + 1],
-                                            'Parameter': [first.Parameter], 'Function': ['Other']})])
+  # ped buttons are ped inputs, not detectors, even with a detector's number and a lower phase
+  config = pd.concat([CONFIG, pd.DataFrame({'DeviceId': [first.DeviceId] * 3, 'Phase': [first.Phase + 1, 0, 0],
+                                            'Parameter': [first.Parameter, first.Parameter, 99],
+                                            'Function': ['Other', 'Ped', 'Ped_Overlap']})])
   out = _run(RAW, {'name': 'detector_health', 'params': {}}, detector_config=config)
   rows = seen['rows']
   assert 'Count' in set(rows['function']) and 'Stopbar Count' not in set(rows['function'])
@@ -227,6 +229,7 @@ def test_a7_detector_config_fallback(monkeypatch):
   assert not rows.duplicated(['DeviceId', 'Detector']).any()
   doubled = rows[(rows['DeviceId'] == first.DeviceId) & (rows['Detector'] == first.Parameter)].iloc[0]
   assert doubled['phase'] == first.Phase and doubled['configured_function'] == first.Function
+  assert not ((rows['DeviceId'] == first.DeviceId) & (rows['Detector'] == 99)).any()
   assert len(out['detector_health']) > 0
 
 
