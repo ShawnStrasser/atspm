@@ -40,13 +40,18 @@ cycle_length_agg AS (
 ),
 
 -- Get actual cycle length events (316) from raw data - last value per time bucket
+-- MAXTIME logs no 316 while it runs free: a programmed cycle of 0 (132) sets it to 0 there, else the last coordinated
+-- one would be filled forward through free running. At the same time, the change to free wins.
 actual_cycle_length_agg AS (
     SELECT 
         TIME_BUCKET(INTERVAL '{{bin_size}} minutes', TimeStamp) AS TimeStamp,
         DeviceId,
-        LAST(Parameter ORDER BY TimeStamp, Parameter)::INT16 AS ActualCycleLength
-    FROM {{from_table}}
-    WHERE EventId = 316
+        LAST(Value ORDER BY TimeStamp, IsFree, Value)::INT16 AS ActualCycleLength
+    FROM (
+        SELECT TimeStamp, DeviceId, Parameter AS Value, FALSE AS IsFree FROM {{from_table}} WHERE EventId = 316
+        UNION ALL
+        SELECT StartTime, DeviceId, 0, TRUE FROM timeline WHERE EventClass = 'Cycle Length Change' AND EventValue = 0
+    )
     GROUP BY 1, 2
 ),
 

@@ -6,7 +6,8 @@
 -- 2. Identifies skipped phases (wait time > 1.5× cycle length)
 -- 3. Relaxes that threshold for waits that saw a TSP adjustment, which delays
 --    service without skipping it
--- 4. Handles free mode (cycle length = 0) using assumed cycle length
+-- 4. Handles free mode (cycle length = 0) using assumed cycle length; for MAXTIME a programmed cycle of 0 (132)
+--    starts free mode, since no 316 is logged while free
 -- 5. Uses MAX of cycle lengths at start and end of phase wait to avoid
 --    false skip detection when cycle length changes mid-wait
 --
@@ -32,15 +33,27 @@ WITH cycle_length_events AS (
     SELECT 
         DeviceId,
         TimeStamp AS ChangeTime,
-        Parameter AS CycleLength
+        Parameter AS CycleLength,
+        FALSE AS IsFree
     FROM {{from_table}}
     WHERE EventId = 316
+    UNION ALL
+    -- MAXTIME logs no 316 while it runs free, so without this the last coordinated cycle would be kept all through
+    -- free running. A programmed cycle of 0 (132) starts free running: cycle 0, so assumed_cycle_length applies.
+    SELECT
+        DeviceId,
+        StartTime AS ChangeTime,
+        0 AS CycleLength,
+        TRUE AS IsFree
+    FROM timeline
+    WHERE EventClass = 'Cycle Length Change' AND IsValid AND EventValue = 0
 {% else %}
     -- Non-MAXTIME: Use Cycle Length Change events from timeline
     SELECT 
         DeviceId,
         StartTime AS ChangeTime,
-        EventValue AS CycleLength
+        EventValue AS CycleLength,
+        FALSE AS IsFree
     FROM timeline
     WHERE EventClass = 'Cycle Length Change' AND IsValid
 {% endif %}
@@ -52,15 +65,16 @@ WITH cycle_length_events AS (
     SELECT 
         DeviceId,
         TimeStamp AS ChangeTime,
-        Parameter AS CycleLength
+        Parameter AS CycleLength,
+        FALSE AS IsFree
     FROM unmatched_previous
     WHERE EventId = {% if controller_type|default('')|lower == 'maxtime' %}933{% else %}932{% endif %}
 {% endif %}
 ),
 -- One row per time, since the ASOF joins below could pick any of several. The longer cycle length wins, as in
--- coordination_agg, and is the one less likely to report a skip.
+-- coordination_agg, and is the one less likely to report a skip; a change to free running at that time wins over both.
 cycle_lengths AS (
-    SELECT DeviceId, ChangeTime, MAX(CycleLength) AS CycleLength
+    SELECT DeviceId, ChangeTime, CASE WHEN bool_or(IsFree) THEN 0 ELSE MAX(CycleLength) END AS CycleLength
     FROM cycle_length_events
     GROUP BY DeviceId, ChangeTime
 ),
