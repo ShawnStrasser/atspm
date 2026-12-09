@@ -567,7 +567,14 @@ class ConnMode:
             parts.append(f"""SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId,
                        (CASE {event} WHEN 131 THEN 931 WHEN 132 THEN 932 WHEN 316 THEN 933 ELSE 934 END)::SMALLINT AS EventId,
                        arg_max({parameter}, ({stamp}, {parameter}))::SMALLINT AS Parameter, TRUE AS IsValid
-                FROM {before(spec['coordination_days'], '131, 132, 316, 318')} GROUP BY {dev}, {event}""")
+                FROM {before(spec['coordination_days'], '131, 132, 318')} GROUP BY {dev}, {event}""")
+            # The actual cycle (933): MAXTIME logs no 316 while free, so a programmed cycle of 0 (132) sets it to 0, and wins over
+            # a 316 at the same time.
+            parts.append(f"""SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, 933::SMALLINT AS EventId,
+                       arg_max(CASE WHEN {event} = 316 THEN {parameter} ELSE 0 END, ({stamp}, {event} = 132))::SMALLINT AS Parameter,
+                       TRUE AS IsValid
+                FROM {before(spec['coordination_days'], '132, 316')} WHERE {event} = 316 OR {parameter} = 0 GROUP BY {dev}
+                HAVING bool_or({event} = 316)""")
         if spec['ped_days'] is not None:
             ped = before(spec['ped_days'], '21, 67, 90')
             inputs = f"SELECT max({stamp})::TIMESTAMP AS TimeStamp, {dev} AS DeviceId, {parameter}::SMALLINT AS Parameter FROM {ped} GROUP BY {dev}, {parameter}"

@@ -9,7 +9,7 @@
 
 #### Fixes:
 
-- **MAXTIME controllers running free no longer keep their last coordinated cycle.** MAXTIME logs its actual cycle (316) only while coordinated, so with `controller_type='maxtime'` `phase_wait` judged skips, and `coordination_agg` filled `ActualCycleLength`, with the last 316 all through free running; `assumed_cycle_length` never applied. A programmed cycle of 0 (132) now starts free running in both: `phase_wait` uses `assumed_cycle_length`, and `ActualCycleLength` is 0. At one ODOT signal, free overnight after an 88 s cycle, waits of 132 to 138 s, each one free cycle, were counted as skips.
+- **MAXTIME controllers running free no longer keep their last coordinated cycle.** MAXTIME logs its actual cycle (316) only while coordinated, so with `controller_type='maxtime'` `phase_wait` judged skips, and `coordination_agg` filled `ActualCycleLength`, with the last 316 all through free running; `assumed_cycle_length` never applied. A programmed cycle of 0 (132) now starts free running in both, and in the actual cycle carried to the next run (933) and `conn=` mode's state: `phase_wait` uses `assumed_cycle_length`, and `ActualCycleLength` is 0 (it stays NULL where no 316 is ever logged). At one ODOT signal, free overnight after an 88 s cycle, waits of 132 to 138 s, each one free cycle, were counted as skips.
 - **`live=True` no longer shows a flashing don't walk with no walk after it as an invalid ped delay.** That row is kept for the next run only; it was shown as a `Ped Delay` from the flashing don't walk to the end of the data.
 ### Version 3.2.0 (November 20, 2026)
 

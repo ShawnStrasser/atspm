@@ -51,6 +51,12 @@ actual_cycle_length_agg AS (
         SELECT TimeStamp, DeviceId, Parameter AS Value, FALSE AS IsFree FROM {{from_table}} WHERE EventId = 316
         UNION ALL
         SELECT StartTime, DeviceId, 0, TRUE FROM timeline WHERE EventClass = 'Cycle Length Change' AND EventValue = 0
+          -- only where an actual cycle is logged: with no 316 at all ActualCycleLength stays unknown (NULL)
+          AND DeviceId IN (SELECT DeviceId FROM {{from_table}} WHERE EventId = 316
+{% if coord_state_found %}
+                           UNION SELECT DeviceId FROM unmatched_previous WHERE EventId = 933
+{% endif %}
+                          )
     )
     GROUP BY 1, 2
 ),

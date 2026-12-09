@@ -134,7 +134,14 @@ def aggregate_data(conn, aggregation_name, to_sql, **kwargs):
         sources = {
             931: "SELECT StartTime AS t, DeviceId, EventValue AS v FROM timeline WHERE EventClass = 'Pattern Change'",
             932: "SELECT StartTime AS t, DeviceId, EventValue AS v FROM timeline WHERE EventClass = 'Cycle Length Change'",
-            933: f"SELECT TimeStamp AS t, DeviceId, Parameter AS v FROM {kwargs['from_table']} WHERE EventId = 316",
+            # MAXTIME logs no 316 while free: a programmed cycle of 0 (132) sets it to 0, and wins over a 316 at the same time
+            933: f"""SELECT t, DeviceId, v FROM (
+                SELECT TimeStamp AS t, DeviceId, Parameter AS v, 0 AS free FROM {kwargs['from_table']} WHERE EventId = 316
+                UNION ALL
+                SELECT StartTime, DeviceId, 0, 1 FROM timeline WHERE EventClass = 'Cycle Length Change' AND EventValue = 0
+                  AND DeviceId IN (SELECT DeviceId FROM {kwargs['from_table']} WHERE EventId = 316{
+                      " UNION SELECT DeviceId FROM unmatched_previous WHERE EventId = 933" if previous else ''}))
+                QUALIFY free = max(free) OVER (PARTITION BY DeviceId, t)""",
             934: f"SELECT TimeStamp AS t, DeviceId, Parameter AS v FROM {kwargs['from_table']} WHERE EventId = 318",
         }
         for code, source in sources.items():
