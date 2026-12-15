@@ -51,6 +51,30 @@
     WHERE EventId IN (1,8,10) AND Detector = 0 --a file saved by atspm 2 has a copy per detector here when by lane
     {%- endif %}
 {% endset %}
+{% set termination_events %}
+    -- Gap-out (4), max-out (5) and force-off (6), for the gap-out test. Kept apart from the phase events, which mark the
+    -- signal states, and saved with them for the next run.
+    SELECT r.TimeStamp as TimeStamp,
+        r.DeviceId as DeviceId,
+        r.EventId as EventId,
+        0 as Detector,
+        r.Parameter AS Phase
+    FROM {{from_table}} r
+    JOIN (SELECT
+            DISTINCT DeviceId, Phase
+            FROM detector_config
+            WHERE Function = 'Presence'
+            ) c
+    ON r.DeviceId = c.DeviceId
+       AND c.Phase = r.Parameter
+    WHERE r.EventId IN (4,5,6)
+    {%- if unmatched %}
+    UNION ALL
+    SELECT TimeStamp, DeviceId, EventId, 0 as Detector, Phase
+    FROM sf_unmatched_previous
+    WHERE EventId IN (4,5,6) AND Detector = 0
+    {%- endif %}
+{% endset %}
 CREATE TABLE sf_intermediate AS
 WITH {% if incremental_run %}{% include 'results_end.sql' %},
 
@@ -137,93 +161,62 @@ WITH lagged as (
     SELECT * FROM on_before_off
 ),
 
---Step 3 depends on the value of by_approach (handled by the Jinja2 template)
-{% if by_approach %}
+-- Step 3: the phase's detection two ways. Detector 0 is all its lanes together, on if any lane is on: its occupancies
+-- are the phase's. Each lane is also kept on its own, with its own copy of the phase events, and judged by itself. A phase
+-- with one lane has no Detector 0: its lane is all its lanes together.
 step3 AS (
-    -- combine_detectors_ByApproach
-    -- This is for Approach-based Split Failures
-    -- Combines detector actuations for all detectors assigned to each phase
-    -- Detector state is determined as an OR condition, so it's on if ANY detectors are on
-    WITH with_values AS (
+    WITH detectors AS (
+        SELECT DISTINCT DeviceId,
+            Detector,
+            Phase FROM step2
+    ),
+    multi_lane AS (
+        SELECT DeviceId, Phase FROM detectors GROUP BY ALL HAVING COUNT(*) > 1
+    ),
+    with_values AS (
         SELECT *,
             CASE
                 WHEN EventId=82 THEN 1
                 WHEN EventId=81 THEN -1
             END as Value
         FROM step2
+        SEMI JOIN multi_lane USING (DeviceId, Phase)
     ),
     with_cumulative AS (
         SELECT *,
             SUM(Value) OVER (PARTITION BY DeviceId, Phase ORDER BY TimeStamp) as CumulativeSum
         FROM with_values
     ),
-    with_state AS (
-        SELECT *,
-            CASE
-                WHEN CumulativeSum > 0 THEN 82
-                ELSE 81
-            END as State
-        FROM with_cumulative
-    ),
-    with_3a AS (
+    combined_lanes AS (
         SELECT TimeStamp,
             DeviceId,
-            State as EventId,
+            CASE WHEN CumulativeSum > 0 THEN 82 ELSE 81 END as EventId,
             0 as Detector,
             Phase
-        FROM with_state
+        FROM with_cumulative
     ),
-
-    -- phase_with_detector_ByApproach
-    -- Combined phase and detector data without duplicating phase data (no need since detector/phases are combined already)
-        phase AS (
+    phase AS (
         {{phase_events}}
+    ),
+    lane_phase AS (
+        -- Each lane's own copy of the phase events, so each lane is grouped with them by its Detector
+        SELECT p.TimeStamp,
+            p.DeviceId,
+            p.EventId,
+            d.Detector,
+            p.Phase
+        FROM phase p
+        JOIN detectors d ON p.DeviceId = d.DeviceId AND p.Phase = d.Phase
     )
     SELECT * FROM phase
+    SEMI JOIN multi_lane USING (DeviceId, Phase)
     UNION ALL
-    SELECT TimeStamp,
-        DeviceId, 
-        EventId, 
-        Detector,
-        Phase
-    FROM with_3a
-),
-{% else %}
-step3 AS (
-    -- phase_with_detector_ByLane
-    -- Duplicate phase events for each unique detector
-    -- This is to be able to do group by operations later using the Detector field, so each detector has it's own phase events to be grouped with
-    -- Detector colum is the detector number for detector events AND associated phase events for that detector
-    WITH detectors AS (
-        SELECT DISTINCT DeviceId,
-            Detector,
-            Phase FROM step2
-    ),
-        phase AS (
-        {{phase_events}}
-    ), 
-    duplicated_phase AS (
-        SELECT TimeStamp, 
-            DeviceId, 
-            EventId, 
-            Detector,
-            Phase 
-        FROM phase
-        NATURAL JOIN detectors
-    )
-    SELECT * FROM duplicated_phase
+    SELECT * FROM combined_lanes
     UNION ALL
-    SELECT TimeStamp,
-        DeviceId, 
-        EventId, 
-        Detector,
-        Phase
-    FROM step2
+    SELECT * FROM lane_phase
+    UNION ALL
+    SELECT TimeStamp, DeviceId, EventId, Detector, Phase FROM step2
 ),
-{% endif %}
-
-
-
 
 step4 AS (
     -- with_barrier
@@ -317,6 +310,8 @@ detector_rows AS (
 ),
 phase_rows AS (
     {{phase_events}}
+    UNION ALL
+    {{termination_events}}
 )
 SELECT d.TimeStamp, d.DeviceId, d.EventId, d.Detector, d.Phase
 FROM detector_rows d
@@ -399,49 +394,101 @@ step8 AS (
         FROM step7
         GROUP BY ALL --DeviceId, Detector, Phase, Cycle_Number
     )
-    SELECT TimeStamp, DeviceId, Detector, Phase,
+    SELECT TimeStamp, DeviceId, Detector, Phase, Cycle_Number,
         CAST(Green_ON + Green_OFF AS FLOAT) / 1000 AS Green_Time,
         CAST(Green_ON AS FLOAT) / NULLIF(Green_ON + Green_OFF, 0) AS Green_Occupancy,  -- a cycle with no green time has none: NULL, never NaN
         CAST(Red_5_ON AS FLOAT) / {{red_time}}000 AS Red_Occupancy
     FROM step1b
 )
 
+{%- if gap_out_on_seconds is not none %},
+lane_marks AS (
+    -- Each lane's cycle: when green and yellow began, whether the lane was on as yellow began, and its first off from
+    -- yellow on (Signal_State 8 or more), up to the end of its cycle (its first red barrier)
+    SELECT s.DeviceId, s.Detector, s.Phase, s.Cycle_Number, v.Cycle_End,
+        MIN(s.TimeStamp) FILTER (WHERE s.EventId = 1) AS Green_Start,
+        MIN(s.TimeStamp) FILTER (WHERE s.EventId = 8) AS Yellow_Start,
+        BOOL_OR(s.Detector_State) FILTER (WHERE s.EventId = 8) AS On_At_Yellow,
+        MIN(s.TimeStamp) FILTER (WHERE s.EventId = 81 AND s.Signal_State >= 8) AS First_Off
+    FROM step6 s
+    JOIN valid_cycles v USING (DeviceId, Detector, Phase, Cycle_Number)
+    WHERE s.Detector <> 0 AND s.TimeStamp <= v.Cycle_End
+    GROUP BY ALL
+),
+terminations AS (
+    {{termination_events}}
+),
+lane_ends AS (
+    -- How the green ended: the last gap-out, max-out or force-off from green to half a second after yellow began
+    SELECT m.DeviceId, m.Detector, m.Phase, m.Cycle_Number, arg_max(t.EventId, t.TimeStamp) AS Termination
+    FROM lane_marks m
+    JOIN terminations t ON t.DeviceId = m.DeviceId AND t.Phase = m.Phase
+        AND t.TimeStamp >= m.Green_Start AND t.TimeStamp <= m.Yellow_Start + INTERVAL 500 MILLISECOND
+    GROUP BY ALL
+),
+gap_out_misses AS (
+    -- A green that gapped out only fails where the lane stayed on, without a break, for the first gap_out_on_seconds
+    -- after yellow began (or to the end of the cycle, if that comes first): a car was left waiting when it ended
+    SELECT m.DeviceId, m.Detector, m.Phase, m.Cycle_Number
+    FROM lane_marks m
+    JOIN lane_ends e USING (DeviceId, Detector, Phase, Cycle_Number)
+    WHERE e.Termination = 4
+        AND NOT (COALESCE(m.On_At_Yellow, FALSE)
+                 AND COALESCE(m.First_Off, m.Cycle_End) >= LEAST(m.Yellow_Start + INTERVAL '{{ (gap_out_on_seconds * 1000) | round | int }}' MILLISECOND, m.Cycle_End))
+){%- endif %},
+lane_failures AS (
+    -- Each lane is judged by itself
+    SELECT l.DeviceId, l.Phase, l.Cycle_Number
+    FROM step8 l
+    {%- if gap_out_on_seconds is not none %}
+    ANTI JOIN gap_out_misses g USING (DeviceId, Detector, Phase, Cycle_Number)
+    {%- endif %}
+    WHERE l.Detector <> 0
+        AND l.Red_Occupancy >= {{red_occupancy_threshold}}
+        AND l.Green_Occupancy >= {{green_occupancy_threshold}}
+    GROUP BY ALL
+),
+multi_lane AS (
+    SELECT DISTINCT DeviceId, Phase FROM step6 WHERE Detector = 0
+),
+phase_cycles AS (
+    -- All the lanes together: Detector 0, or the one lane of a phase with one
+    SELECT * FROM step8 WHERE Detector = 0
+    UNION ALL
+    SELECT * FROM step8 ANTI JOIN multi_lane USING (DeviceId, Phase)
+),
+judged AS (
+    -- A phase's cycle failed when any of its lanes failed. Its times and occupancies are those of all its lanes together.
+    SELECT p.TimeStamp, p.DeviceId, p.Phase, p.Green_Time, p.Green_Occupancy, p.Red_Occupancy,
+        f.Cycle_Number IS NOT NULL AS Failed
+    FROM phase_cycles p
+    LEFT JOIN lane_failures f USING (DeviceId, Phase, Cycle_Number)
+)
+
 {% if not by_cycle %}
 SELECT 
     time_bucket(interval '{{bin_size}} minutes', TimeStamp) as TimeStamp,
     DeviceId,
-    {% if not by_approach %}
-    Detector::int16 as Detector,
-    {% endif %}
     Phase::int16 as Phase,
     AVG(Green_Time)::float as Green_Time,
     AVG(Green_Occupancy)::float as Green_Occupancy,
     AVG(Red_Occupancy)::float as Red_Occupancy,
-    SUM(CASE WHEN 
-        Red_Occupancy>={{red_occupancy_threshold}}
-        AND Green_Occupancy>={{green_occupancy_threshold}}
-        THEN 1 ELSE 0 END)::int16 AS Split_Failure,
+    SUM(Failed::INT)::int16 AS Split_Failure,
     --How many cycles finished in this bin, so the averages and the share of failures roll up exactly from this table
     COUNT(*)::int16 AS Cycles
-FROM step8
+FROM judged
 GROUP BY ALL
 ;
 {% else %}
 SELECT
     TimeStamp,
     DeviceId,
-    {% if not by_approach %}
-    Detector::int16 as Detector,
-    {% endif %}
     Phase::int16 as Phase,
     Green_Time,
     Green_Occupancy,
     Red_Occupancy,
-    (CASE WHEN 
-        Red_Occupancy>={{red_occupancy_threshold}}
-        AND Green_Occupancy>={{green_occupancy_threshold}}
-        THEN 1 ELSE 0 END)::int16 AS Split_Failure
-FROM step8
+    Failed::int16 AS Split_Failure
+FROM judged
 ;
 {% endif %}
 

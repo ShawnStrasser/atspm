@@ -36,6 +36,11 @@ ARRIVAL_CARRY_AGGREGATIONS = ('arrival_on_green', 'platoon_ratio')
 DEFAULT_SPILLBACK_ON_SECONDS = 6
 DEFAULT_SPILLBACK_GAP_SECONDS = 4
 
+# split_failures defaults. Each lane is judged by itself; a green that gapped out only fails where the lane stayed on, without
+# a break, for this many seconds after yellow began. gap_out_on_seconds=None judges a gap-out like any other green.
+DEFAULT_SPLIT_FAILURE_PARAMS = {'red_time': 5, 'red_occupancy_threshold': 0.80, 'green_occupancy_threshold': 0.80,
+                                'gap_out_on_seconds': 8, 'by_approach': True, 'by_cycle': False}
+
 # The default time lapse before a new unique ped actuation is counted.
 DEFAULT_SECONDS_BETWEEN_ACTUATIONS = 15
 
@@ -65,7 +70,7 @@ AGGREGATION_PARAMS = {
     'platoon_ratio': set(),
     'yellow_red': {'latency_offset_seconds', 'min_red_offset'},
     'arrival_pattern': {'latency_offset_seconds', 'offset_slice_seconds'},
-    'split_failures': {'red_time', 'red_occupancy_threshold', 'green_occupancy_threshold', 'by_approach', 'by_cycle'},
+    'split_failures': {'red_time', 'red_occupancy_threshold', 'green_occupancy_threshold', 'gap_out_on_seconds', 'by_approach', 'by_cycle'},
     'terminations': set(),
     'splits': set(),
     'coordination': set(),
@@ -148,6 +153,15 @@ def _spillback_params(params):
             raise ValueError("queue_model must be True or False")
         if params['queue_model'] and params['spillback_on_seconds'] is None:
             raise ValueError("queue_model needs the spillback flag: it reads the same detector state. Leave spillback_on_seconds set.")
+    return params
+
+
+def _split_failure_params(params):
+    """split_failures params with the defaults filled in, checked. A copy, leaving the caller's dict alone."""
+    params = {**DEFAULT_SPLIT_FAILURE_PARAMS, **params}
+    value = params['gap_out_on_seconds']
+    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0):
+        raise ValueError("gap_out_on_seconds must be a positive number of seconds, or None to judge a gap-out like any other green")
     return params
 
 
@@ -427,6 +441,7 @@ class SignalDataProcessor:
             {**agg, 'params': detector_health_params(agg.get('params', {}))} if agg['name'] == 'detector_health'
             else {**agg, 'params': _spillback_params(agg.get('params', {}))} if agg['name'] in ('arrival_on_green', 'approach_delay')
             else {**agg, 'params': _arrival_pattern_params(agg.get('params', {}))} if agg['name'] == 'arrival_pattern'
+            else {**agg, 'params': _split_failure_params(agg.get('params', {}))} if agg['name'] == 'split_failures'
             else agg
             for agg in self.aggregations
         ]

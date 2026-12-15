@@ -145,10 +145,11 @@ params = {
         {
             'name': 'split_failures', 
             'params': {
-                'red_time': 5,              # Min red time to consider a split failure
+                'red_time': 5,              # Seconds of red after yellow the red occupancy covers (defaults shown)
                 'red_occupancy_threshold': 0.80,
                 'green_occupancy_threshold': 0.80,
-                'by_approach': True         # Must be True: by_approach=False raises
+                'gap_out_on_seconds': 8,    # At a gap-out the lane must stay on this long after yellow begins; None turns the test off
+                'by_approach': True         # A row per phase. Must be True: by_approach=False raises
             }
         },
         {
@@ -276,7 +277,7 @@ All of the following tables include a `TimeStamp` column aligned to the start of
 - **Left-Turn Gaps** (`left_turn_gaps`): Gaps in the traffic on each through phase by length, so a dashboard can pick any critical gap for the left turn across it. See [Left-Turn Gaps](#left-turn-gaps).
 - **Yellow and Red Actuations** (`yellow_red`): Distribution of detector actuations relative to the start of red, including red offset and signal state. A row belongs to the `bin_size` bin of its cycle's red begin. Incremental runs give the same rows as one big run: a bin is written once the last cycle with a red in it has finished, so with runs cut on the bin each one comes out a run later, and the events it waits for are kept in `unmatched_events` (synthetic `EventId` 951 to 954).
 - **Arrival Pattern** (`arrival_pattern`): `yellow_red` for `Advance` detectors: each vehicle is moved forward to the stop bar the way `arrival_on_green` does it (`DistanceFromStopBar`, `MPH`, `LatencyCorrection` and their defaults), and counted by the seconds from the red begin of the cycle it arrives in. `Red_Offset` is rounded to the nearest `offset_slice_seconds` (5 unless given). On 150 ODOT signals over one day that is about 5,400 rows per signal, or 1,445 per phase. There is no spillback handling. Incremental runs give the same rows as one big run, by the same rule as `yellow_red` (synthetic `EventId` 960 to 963).
-- **Split Failures** (`split_failures`): Green and red occupancies by phase (and optionally detector/approach) and a count of cycles that meet split-failure thresholds; can be returned either per cycle or aggregated into time bins. Incremental runs give the same rows as one big run: a bin is written once, whole, by the first run that reaches the end of it, by the same rule as [Arrival on Green](#arrival-on-green), and `sf_unmatched` holds the events a later run needs. A missing detector off is filled in half way to the next on, but no earlier than the start of that on's bin, and a cycle is done at its first red barrier, so a run never needs an event it has not seen.
+- **Split Failures** (`split_failures`): Green and red occupancies by phase and a count of cycles that failed; can be returned either per cycle or aggregated into time bins. Each lane (stop bar `Presence` detector) is judged by itself: it fails a cycle when its green occupancy and its occupancy over the first `red_time` seconds of red both reach their thresholds (80% by default). A cycle fails when any of the phase's lanes fails. Judging the lanes together, on whenever any lane is on, lets one lane fill the green and another the red, and makes failures climb with the number of lanes: at 626 ODOT phases over five weekdays, 2.5% of cycles failed with one lane either way, while two lanes went from 2.4% judged by lane to 4.0% together, and three or more from 3.8% to 9.5%. A green that gapped out (event 4) only fails where the lane also stayed on, without a break, for the first `gap_out_on_seconds` (default 8) after yellow began, or to the end of the cycle if that comes first: a car was already waiting when the green ended. Without it, a car arriving in yellow after a gap-out made a failure of a green that had room to spare. On 49 ODOT one-lane phases, where a 20 to 75 ft zone behind the stop bar shows whether the queue had cleared, the test raised the share of flags that were real from 72.5% to 89.7% and kept 99.9% of the real ones. `Green_Occupancy` and `Red_Occupancy` stay those of all the phase's lanes together, the share of the green (and of the first seconds of red) with a vehicle on any lane. Incremental runs give the same rows as one big run: a bin is written once, whole, by the first run that reaches the end of it, by the same rule as [Arrival on Green](#arrival-on-green), and `sf_unmatched` holds the events a later run needs. A missing detector off is filled in half way to the next on, but no earlier than the start of that on's bin, and a cycle is done at its first red barrier, so a run never needs an event it has not seen.
 - **Terminations** (`terminations`): Counts of GapOut, MaxOut, and ForceOff terminations by phase.
 - **Splits** (`splits`): MAXTIME-specific split events (cycle length/split services) aggregated by interval.
 - **Coordination** (`coordination`): Raw events for Pattern, Cycle Length, Actual Cycle Length (MAXTIME), and Actual Offset (MAXTIME). Includes both `Raw_TimeStamp` and binned `TimeStamp`.
@@ -743,9 +744,9 @@ To roll the average up over a longer period, weight it: `SUM(AvgPhaseWait * Samp
 *   `DeviceId` (INTEGER or TEXT): Unique identifier for the controller (type depends on input).
 *   `Phase` (INT16): Phase number.
 *   `Green_Time` (FLOAT): Average green time, in seconds per cycle.
-*   `Green_Occupancy` (FLOAT): Average green occupancy (0.0 - 1.0).
-*   `Red_Occupancy` (FLOAT): Average red occupancy (0.0 - 1.0).
-*   `Split_Failure` (INT16): Cycles that failed.
+*   `Green_Occupancy` (FLOAT): Average green occupancy (0.0 - 1.0), on while any of the phase's lanes is on.
+*   `Red_Occupancy` (FLOAT): Average red occupancy (0.0 - 1.0), over the first `red_time` seconds of red, on while any lane is on.
+*   `Split_Failure` (INT16): Cycles that failed: any of the phase's lanes failed.
 *   `Cycles` (INT16): Cycles finished in this bin, the count behind the three averages and `Split_Failure`. Left out with `by_cycle=True` (default False), where each row is one cycle.
 
 `Cycles` lets a longer period roll up exactly from this table alone:
@@ -797,7 +798,7 @@ GROUP BY DeviceId, Phase
 
 #### sf_unmatched
 (Split Failures Unmatched)
-The events a later run works out `split_failures` from: each detector's last event, and the events of a phase's unfinished cycle from its green on, with `Detector` 0 on the phase events.
+The events a later run works out `split_failures` from: each detector's last event, and the events of a phase's unfinished cycle from its green on (with its gap-outs, max-outs and force-offs), with `Detector` 0 on the phase events.
 *   `TimeStamp` (DATETIME): Timestamp of the event.
 *   `DeviceId` (INTEGER or TEXT): Unique identifier for the controller (type depends on input).
 *   `EventId` (INT16): Event ID.
