@@ -262,7 +262,8 @@ step5 AS (
     ),
     step2a as (
         SELECT *,
-            CAST(COUNT(*) FILTER (WHERE EventId = 1) OVER device_order AS UINTEGER) AS Cycle_Number,
+            -- COUNT(CASE), not COUNT(*) FILTER: DuckDB counts a filtered running window from the start again for every row
+            CAST(COUNT(CASE WHEN EventId = 1 THEN 1 END) OVER device_order AS UINTEGER) AS Cycle_Number,
             -- The detector's state is its latest on or off event. Events tied on TimeStamp and EventId are the same state.
             CAST(LAST_VALUE(Detector_State_Change IGNORE NULLS) OVER device_order AS BOOL) AS Detector_State,
             -- Same sort as above, so saved here rather than sorted again for the time between events below

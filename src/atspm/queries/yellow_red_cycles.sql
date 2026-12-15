@@ -76,7 +76,7 @@ cycle_events AS (
 
 numbered_events AS (
     SELECT *,
-        COUNT(*) FILTER (WHERE EventId = 1) OVER (PARTITION BY DeviceId, Phase ORDER BY TimeStamp, EventId) AS Cycle_Number
+        COUNT(CASE WHEN EventId = 1 THEN 1 END) OVER (PARTITION BY DeviceId, Phase ORDER BY TimeStamp, EventId) AS Cycle_Number
     FROM cycle_events
 ),
 

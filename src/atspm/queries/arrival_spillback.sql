@@ -85,7 +85,7 @@ detector_actuations AS (
 -- order.
 detector_groups AS (
     SELECT *{% if approach_delay %},
-        COUNT(*) FILTER (WHERE Starts_Group) OVER (
+        COUNT(CASE WHEN Starts_Group THEN 1 END) OVER (
             PARTITION BY DeviceId, Parameter ORDER BY TimeStamp, Step
             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
         ) AS Group_Number{% endif %}
