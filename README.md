@@ -187,7 +187,8 @@ params = {
                 'preempt_recovery_seconds': 120, # Time after preempt ends to exclude
                 'assumed_cycle_length': 140,     # Fallback cycle length (Free mode)
                 'skip_multiplier': 1.5,          # Threshold for skipped phases
-                'tsp_skip_multiplier': 2.0       # Same, for waits that saw a TSP adjustment
+                'tsp_skip_multiplier': 2.0,      # Same, for waits that saw a TSP adjustment
+                'skip_call_minutes': 15          # A skip needs the phase's call logged this long before the wait, or in it
             }
         },
         {'name': 'ped_delay', 'params': {}},

@@ -47,6 +47,9 @@ def _raw():
     events += _wait("08:00:00", 135) + _wait("09:15:00", 200) + _wait("09:45:00", 230)
     # Coordinated again: 160 s is over 1.5 x 100 = 150 s, a skip; 120 s is not.
     events += _wait("11:00:00", 160) + _wait("11:30:00", 120)
+    # Phase 2 is served again and again meanwhile: the signal passes phase 4 by
+    for green in pd.date_range(_ts("07:55:07"), _ts("11:40:00"), freq="50s"):
+        events += [(green, 1, 1, 2), (green + pd.Timedelta(seconds=20), 1, 7, 2)]
     df = pd.DataFrame(events, columns=["TimeStamp", "DeviceId", "EventId", "Parameter"])
     df["DeviceId"] = df["DeviceId"].astype("int64")
     df["EventId"] = df["EventId"].astype("int16")

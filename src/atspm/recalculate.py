@@ -259,9 +259,10 @@ def _sweep_chains(conn):
 
 # What the chain's state keeps that is not a cycle, interval or bin still to write: each device's last bin with data (935) and last
 # event (936), ped press (937), unique actuations of bins written already (943), next ped bin and last activity (944, 945), last phase
-# call (955), each detector's last actuation (956), each phase's last green, yellow and red end (966 to 968), coordination's plan, cycle
+# call (955), each detector's last actuation (956), each phase's last green, yellow and red end (966 to 968), the greens and calls
+# its open waits are judged by (969), coordination's plan, cycle
 # and offset (931 to 934) and has_data's memory (970 to 999)
-MEMORY = (935, 936, 937, 943, 944, 945, 955, 956, 966, 967, 968, 931, 932, 933, 934)
+MEMORY = (935, 936, 937, 943, 944, 945, 955, 956, 966, 967, 968, 969, 931, 932, 933, 934)
 
 
 def _still_open(conn, schema, devices, start, end):

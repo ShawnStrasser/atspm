@@ -3,7 +3,13 @@
 -- 
 -- This measure filters phase wait events from the timeline and:
 -- 1. Excludes phase waits occurring during or within N minutes after a preempt
--- 2. Identifies skipped phases (wait time > 1.5× cycle length)
+-- 2. Identifies skipped phases: the wait is longer than 1.5× the cycle length, and
+--    a. the phase's own call was logged (43 or 44) during the wait or in the skip_call_minutes before it. A call held on
+--       for longer logs nothing, and cannot be told from a phase on recall or one whose call end was lost; and
+--    b. the signal passed the phase by: another phase got its green twice during the wait, or held its green through
+--       a whole cycle of it. A signal whose round is longer than the cycle on file (every phase running to its max,
+--       free overnight) serves every phase once a round: each wait is long, and no phase is skipped; and
+--    c. it is not a left turn that was shown its flashing yellow arrow meanwhile: its cars could turn.
 -- 3. Relaxes that threshold for waits that saw a TSP adjustment, which delays
 --    service without skipping it
 -- 4. Handles free mode (cycle length = 0) using assumed cycle length; for MAXTIME a programmed cycle of 0 (132)
@@ -20,6 +26,7 @@
 --   skip_multiplier: Threshold multiplier for skipped phase detection
 --   tsp_skip_multiplier: Threshold multiplier used in place of skip_multiplier when
 --                        a TSP adjustment occurred during the wait
+--   skip_call_minutes: How long before a wait its phase's last logged call may be for the wait to be a skip
 --   controller_type: Controller type string (case-insensitive). When 'maxtime', 
 --                    uses ActualCycleLength (EventId 316) instead of CycleLength (EventId 132)
 
@@ -164,7 +171,7 @@ phase_waits_with_cycle AS (
     WHERE NOT pw.PreemptFlag
 ),
 
--- Calculate skipped phase flag using the MAXIMUM of start and end cycle lengths
+-- Flag the waits long enough to be a skip, using the MAXIMUM of start and end cycle lengths
 -- This prevents false positives when cycle length decreases mid-wait
 phase_waits_classified AS (
     SELECT
@@ -178,8 +185,87 @@ phase_waits_classified AS (
         -- ordinary multiplier reports skips for phases that were in fact served.
         CASE WHEN Duration > (GREATEST(StartCycleLength, EndCycleLength) *
                  CASE WHEN TspFlag THEN {{tsp_skip_multiplier}} ELSE {{skip_multiplier}} END)
-             THEN 1 ELSE 0 END AS IsSkipped
+             THEN 1 ELSE 0 END AS IsLong
     FROM phase_waits_with_cycle
+),
+
+-- What the long waits are judged by. Kind 1 = green start, 2 = green end, 3 = call on or off; 4 = overlap green start, 5 = its
+-- end (Phase then holds the overlap).
+-- Incremental runs add those of earlier runs a wait still open began before (synthetic EventId 969, Parameter = kind * 100 + phase).
+service_events AS MATERIALIZED (
+    SELECT DeviceId, TimeStamp, Parameter AS Phase, CASE EventId WHEN 1 THEN 1 WHEN 7 THEN 2 WHEN 61 THEN 4 WHEN 63 THEN 5 ELSE 3 END AS Kind
+    FROM {{from_table}} WHERE EventId IN (1, 7, 43, 44, 61, 63)
+{% if incremental_run|default(false) and unmatched|default(false) %}
+    UNION ALL
+    SELECT DeviceId, TimeStamp, Parameter % 100, Parameter // 100 FROM unmatched_previous WHERE EventId = 969
+{% endif %}
+),
+greens AS (
+    SELECT DeviceId, Phase, TimeStamp AS GreenStart, CASE WHEN NextKind = 2 THEN NextTime END AS GreenEnd
+    FROM (
+        SELECT *, LEAD(Kind) OVER w AS NextKind, LEAD(TimeStamp) OVER w AS NextTime
+        FROM service_events WHERE Kind IN (1, 2)
+        WINDOW w AS (PARTITION BY DeviceId, Phase ORDER BY TimeStamp, Kind DESC)
+    )
+    WHERE Kind = 1
+),
+overlap_greens AS (
+    SELECT DeviceId, Phase AS Overlap, TimeStamp AS GreenStart, CASE WHEN NextKind = 5 THEN NextTime END AS GreenEnd
+    FROM (
+        SELECT *, LEAD(Kind) OVER w AS NextKind, LEAD(TimeStamp) OVER w AS NextTime
+        FROM service_events WHERE Kind IN (4, 5)
+        WINDOW w AS (PARTITION BY DeviceId, Phase ORDER BY TimeStamp, Kind DESC)
+    )
+    WHERE Kind = 4
+),
+long_waits AS MATERIALIZED (
+    SELECT * FROM phase_waits_classified WHERE IsLong = 1
+),
+-- Long waits during which one other phase got two greens, or was green for a whole cycle
+passed_by AS (
+    SELECT DISTINCT DeviceId, Phase, StartTime
+    FROM (
+        SELECT w.DeviceId, w.Phase, w.StartTime
+        FROM long_waits w
+        JOIN greens g ON g.DeviceId = w.DeviceId AND g.Phase <> w.Phase
+            AND g.GreenStart < w.EndTime AND COALESCE(g.GreenEnd, w.EndTime) > w.StartTime
+        GROUP BY w.DeviceId, w.Phase, w.StartTime, g.Phase
+        HAVING COUNT(*) FILTER (WHERE g.GreenStart >= w.StartTime) >= 2
+            OR MAX(DATE_DIFF('millisecond', GREATEST(g.GreenStart, w.StartTime), LEAST(COALESCE(g.GreenEnd, w.EndTime), w.EndTime)))
+                >= 1000::BIGINT * MAX(w.EffectiveCycleLength)
+    )
+),
+called AS (
+    SELECT DISTINCT w.DeviceId, w.Phase, w.StartTime
+    FROM long_waits w
+    JOIN service_events c ON c.DeviceId = w.DeviceId AND c.Phase = w.Phase AND c.Kind = 3
+        AND c.TimeStamp <= w.EndTime AND c.TimeStamp >= w.StartTime - INTERVAL '{{skip_call_minutes}}' MINUTE
+),
+-- Left turns (1, 3, 5, 7) shown their flashing yellow arrow during the wait. The arrow's overlap is green with the left turn
+-- itself (it starts at the same moment as the green that ends the wait) and flashes beside the through phases of its street,
+-- starting a few seconds into their green. An overlap of the through phase itself starts with it.
+flashing_greens AS (  -- each overlap green with the seconds since a through phase of each street (2 or 6, 4 or 8) went green
+    SELECT o.*, DATE_DIFF('millisecond', a.GreenStart, o.GreenStart) / 1000.0 AS Street1, DATE_DIFF('millisecond', b.GreenStart, o.GreenStart) / 1000.0 AS Street2
+    FROM overlap_greens o
+    ASOF LEFT JOIN (SELECT DISTINCT DeviceId, GreenStart FROM greens WHERE Phase IN (2, 6)) a ON a.DeviceId = o.DeviceId AND a.GreenStart <= o.GreenStart
+    ASOF LEFT JOIN (SELECT DISTINCT DeviceId, GreenStart FROM greens WHERE Phase IN (4, 8)) b ON b.DeviceId = o.DeviceId AND b.GreenStart <= o.GreenStart
+),
+flashing_arrow AS (
+    SELECT DISTINCT w.DeviceId, w.Phase, w.StartTime
+    FROM long_waits w
+    JOIN overlap_greens own ON own.DeviceId = w.DeviceId AND own.GreenStart = w.EndTime
+    JOIN flashing_greens f ON f.DeviceId = w.DeviceId AND f.Overlap = own.Overlap
+        AND f.GreenStart < w.EndTime AND COALESCE(f.GreenEnd, w.EndTime) > w.StartTime
+    WHERE w.Phase IN (1, 3, 5, 7)
+      AND CASE WHEN w.Phase IN (1, 5) THEN f.Street1 ELSE f.Street2 END BETWEEN 1 AND 10
+),
+phase_waits_judged AS (
+    SELECT w.*,
+        CASE WHEN w.IsLong = 1 AND p.Phase IS NOT NULL AND c.Phase IS NOT NULL AND f.Phase IS NULL THEN 1 ELSE 0 END AS IsSkipped
+    FROM phase_waits_classified w
+    LEFT JOIN passed_by p ON p.DeviceId = w.DeviceId AND p.Phase = w.Phase AND p.StartTime = w.StartTime
+    LEFT JOIN called c ON c.DeviceId = w.DeviceId AND c.Phase = w.Phase AND c.StartTime = w.StartTime
+    LEFT JOIN flashing_arrow f ON f.DeviceId = w.DeviceId AND f.Phase = w.Phase AND f.StartTime = w.StartTime
 )
 
 -- Final aggregation by time bucket, device, and phase
@@ -191,5 +277,5 @@ SELECT
     MAX(Duration) AS MaxPhaseWait,
     SUM(IsSkipped) AS TotalSkips,
     COUNT(*)::INT32 AS Samples
-FROM phase_waits_classified
+FROM phase_waits_judged
 GROUP BY 1, 2, 3
