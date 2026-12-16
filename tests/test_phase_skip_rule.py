@@ -26,7 +26,7 @@ def overlap(number, start, seconds):
     return [(at(start), 61, number), (at(start + seconds), 63, number), (at(start + seconds + 4), 64, number)]
 
 
-def skips(events, cuts=()):
+def skips(events, cuts=(), carried_rows=None):
     """Phase -> skips, in one run or in runs cut at these seconds."""
     last = int(max((e[0] - T0).total_seconds() for e in events))
     heartbeat = [(at(s), 82 if s % 20 else 81, 5) for s in range(0, last + 10, 10)]      # the log never falls silent
@@ -50,6 +50,8 @@ def skips(events, cuts=()):
                 found[phase] = found.get(phase, 0) + n
             if cuts:
                 unmatched = processor.conn.query("SELECT * FROM unmatched_events").df()
+                if carried_rows is not None:
+                    carried_rows.append(int((unmatched["EventId"] == 969).sum()))
     return found
 
 
@@ -86,6 +88,15 @@ def test_a_left_turn_shown_its_flashing_arrow_is_not_skipped():
     assert skips(served)[1] == 1
     assert skips(served + overlap(1, 23, 37))[1] == 0            # flashing from 3 s into the opposing through
     assert skips(served + overlap(1, 20, 40))[1] == 1            # starts with it: the through phase's own overlap
+
+
+def test_a_call_never_served_keeps_two_hours_of_greens_between_runs():
+    events = [(at(10), 43, 4)]
+    for second in range(20, 6 * 3600, 100):
+        events += green(2, second, 60)
+    carried = []
+    skips(events, cuts=range(900, 6 * 3600, 900), carried_rows=carried)
+    assert max(carried[-8:]) <= 2 * 2 * 3600 / 100 + 5
 
 
 @pytest.mark.parametrize("shown, expected", [(False, 1), (True, 0)])

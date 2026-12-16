@@ -219,7 +219,8 @@ overlap_greens AS (
     WHERE Kind = 4
 ),
 long_waits AS MATERIALIZED (
-    SELECT * FROM phase_waits_classified WHERE IsLong = 1
+    -- judged by its last 2 hours at most, so a wait open for days keeps no more than that between runs (data_aggregator.py)
+    SELECT *, GREATEST(StartTime, EndTime - INTERVAL 2 HOUR) AS JudgeFrom FROM phase_waits_classified WHERE IsLong = 1
 ),
 -- Long waits during which one other phase got two greens, or was green for a whole cycle
 passed_by AS (
@@ -228,10 +229,10 @@ passed_by AS (
         SELECT w.DeviceId, w.Phase, w.StartTime
         FROM long_waits w
         JOIN greens g ON g.DeviceId = w.DeviceId AND g.Phase <> w.Phase
-            AND g.GreenStart < w.EndTime AND COALESCE(g.GreenEnd, w.EndTime) > w.StartTime
+            AND g.GreenStart < w.EndTime AND COALESCE(g.GreenEnd, w.EndTime) > w.JudgeFrom
         GROUP BY w.DeviceId, w.Phase, w.StartTime, g.Phase
-        HAVING COUNT(*) FILTER (WHERE g.GreenStart >= w.StartTime) >= 2
-            OR MAX(DATE_DIFF('millisecond', GREATEST(g.GreenStart, w.StartTime), LEAST(COALESCE(g.GreenEnd, w.EndTime), w.EndTime)))
+        HAVING COUNT(*) FILTER (WHERE g.GreenStart >= w.JudgeFrom) >= 2
+            OR MAX(DATE_DIFF('millisecond', GREATEST(g.GreenStart, w.JudgeFrom), LEAST(COALESCE(g.GreenEnd, w.EndTime), w.EndTime)))
                 >= 1000::BIGINT * MAX(w.EffectiveCycleLength)
     )
 ),
@@ -255,7 +256,7 @@ flashing_arrow AS (
     FROM long_waits w
     JOIN overlap_greens own ON own.DeviceId = w.DeviceId AND own.GreenStart = w.EndTime
     JOIN flashing_greens f ON f.DeviceId = w.DeviceId AND f.Overlap = own.Overlap
-        AND f.GreenStart < w.EndTime AND COALESCE(f.GreenEnd, w.EndTime) > w.StartTime
+        AND f.GreenStart < w.EndTime AND COALESCE(f.GreenEnd, w.EndTime) > w.JudgeFrom
     WHERE w.Phase IN (1, 3, 5, 7)
       AND CASE WHEN w.Phase IN (1, 5) THEN f.Street1 ELSE f.Street2 END BETWEEN 1 AND 10
 ),
