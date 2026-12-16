@@ -154,6 +154,26 @@ def aggregate_data(conn, aggregation_name, to_sql, **kwargs):
             GROUP BY s.DeviceId, l.Last_Event;
             """
 
+    # phase_wait judges a wait by the greens and calls during it (phase_wait.sql). For the waits still open, the next run needs those
+    # logged so far: the greens of each phase and overlap since the device's oldest open wait began, the one before that, and each
+    # phase's last call.
+    if aggregation_name == 'phase_wait' and kwargs.get('incremental_run', False):
+        previous = (" UNION ALL SELECT DeviceId, TimeStamp, Parameter FROM unmatched_previous WHERE EventId = 969"
+                    if kwargs.get('unmatched', False) else '')
+        query += f"""
+            INSERT INTO unmatched_events
+            WITH seen AS (
+                SELECT DeviceId, TimeStamp, (CASE EventId WHEN 1 THEN 100 WHEN 7 THEN 200 WHEN 61 THEN 400 WHEN 63 THEN 500 ELSE 300 END + Parameter)::INT16 AS Code
+                FROM {kwargs['from_table']} WHERE EventId IN (1, 7, 43, 44, 61, 63) AND Parameter BETWEEN 0 AND 99{previous}
+            ),
+            oldest AS (SELECT DeviceId, MIN(TimeStamp) AS Since FROM unmatched_events WHERE EventId IN (902, 903) GROUP BY 1)
+            SELECT DISTINCT s.TimeStamp, s.DeviceId, 969 AS EventId, s.Code AS Parameter, TRUE AS IsValid
+            FROM seen s LEFT JOIN oldest o ON o.DeviceId = s.DeviceId
+            QUALIFY (s.Code // 100 <> 3 AND s.TimeStamp >= o.Since)
+                 OR s.TimeStamp = MAX(CASE WHEN s.Code // 100 = 3 OR s.TimeStamp < o.Since THEN s.TimeStamp END)
+                                  OVER (PARTITION BY s.DeviceId, s.Code);
+            """
+
     try:
         if to_sql: # return sql as string
             return query

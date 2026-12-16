@@ -77,7 +77,7 @@ AGGREGATION_PARAMS = {
     'coordination_agg': set(),
     'ped': {'seconds_between_actuations', 'return_volumes'},
     'ped_delay': set(),
-    'phase_wait': {'preempt_recovery_seconds', 'assumed_cycle_length', 'skip_multiplier', 'tsp_skip_multiplier'},
+    'phase_wait': {'preempt_recovery_seconds', 'assumed_cycle_length', 'skip_multiplier', 'tsp_skip_multiplier', 'skip_call_minutes'},
     'timeline': {'maxtime', 'min_duration', 'cushion_time', 'max_event_gap_seconds', 'live', 'live_transform'},
 }
 
@@ -85,7 +85,7 @@ AGGREGATION_PARAMS = {
 # The table each synthetic row of the main unmatched file belongs to. Any other row is a timeline interval still open. 936 and 942
 # are every table's.
 STATE_TABLES = {**dict.fromkeys(range(927, 931), 'left_turn_gaps'), **dict.fromkeys(range(931, 935), 'coordination_agg'), 935: 'timeline', 955: 'timeline',
-                **dict.fromkeys((966, 967, 968), 'timeline'),
+                **dict.fromkeys((966, 967, 968), 'timeline'), 969: 'phase_wait',
                 **dict.fromkeys((937, 943, 944, 945, 946, 947), 'ped'),
                 **dict.fromkeys((938, 939, 940, 941, 948, 949, 950, 964, 965), 'arrival_on_green'),
                 **dict.fromkeys((951, 952, 953, 954), 'yellow_red'), 956: 'actuations',
@@ -995,6 +995,9 @@ class SignalDataProcessor:
                     # excluded the way preempts are.
                     if 'tsp_skip_multiplier' not in params:
                         params['tsp_skip_multiplier'] = 2.0
+                    # A call last logged longer before the wait than this is held on (recall, a lost call end): not a skip
+                    if 'skip_call_minutes' not in params:
+                        params['skip_call_minutes'] = 15
 
                 #######################
                 ### Timeline ###
