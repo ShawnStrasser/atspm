@@ -1,6 +1,6 @@
 """
-A long phase wait is a skip only when the phase was called, the signal passed it by (another phase served twice, or green for
-a whole cycle), and no flashing yellow arrow let its left turns go meanwhile.
+A long phase wait is a skip only when the phase was called and its ring passed it by: another phase of the ring green, then green
+again.
 
 Bryan, TX, December 2026: a signal whose detectors all failed ran every phase to its max, so each round took 145-200 s on a
 90 s cycle, and each phase counted about 450 skips in 14 days while it was served every round.
@@ -63,8 +63,16 @@ def test_a_phase_passed_by_twice_is_skipped():
     assert skips(events)[4] == 1
 
 
-def test_a_phase_waiting_while_another_holds_green_a_whole_cycle_is_skipped():
-    assert skips(CALL + green(2, 20, 160) + green(4, 190, 20))[4] == 1
+def test_a_phase_called_during_a_green_that_comes_round_again_is_skipped():
+    assert skips([(at(-40), 1, 2), (at(30), 7, 2), (at(30), 8, 2), (at(34), 9, 2), (at(34), 10, 2), (at(35), 11, 2)] + CALL
+                 + green(1, 40, 30) + green(2, 80, 100) + green(4, 190, 20))[4] == 1
+
+
+def test_a_phase_served_next_after_one_long_green_is_not_skipped():
+    """Villa Maria & Briarcrest, Jan 8 2025, 8:15 PM: phase 2 green 97 s on a 90 s cycle, then 4, then 1 again; 5 and 6 each ran twice."""
+    events = [(at(1), 43, 1)] + green(1, 5, 45) + green(2, 56, 117) + green(4, 180, 25) + green(1, 210, 45)
+    events += green(5, 5, 20) + green(6, 31, 45) + green(5, 82, 20) + green(6, 108, 65) + green(5, 210, 20)
+    assert skips(events)[1] == 0
 
 
 def test_one_long_round_that_serves_every_phase_skips_none():
@@ -83,11 +91,12 @@ def test_a_phase_with_no_call_logged_for_long_is_not_skipped():
     assert skips(events)[4] == 0
 
 
-def test_a_left_turn_shown_its_flashing_arrow_is_not_skipped():
-    served = [(at(10), 43, 1), (at(195), 44, 1)] + green(6, 20, 40) + green(6, 110, 40) + green(1, 190, 20) + overlap(1, 190, 20)
+def test_a_left_turn_passed_by_while_its_arrow_flashes_is_skipped():
+    """Briarcrest & Campus, Jan 9 2025, 1:58 PM: 2 and 4 both ran twice before phase 1 did."""
+    served = [(at(10), 43, 1), (at(220), 44, 1)] + green(2, 20, 60) + green(4, 90, 20) + green(2, 120, 60) + green(4, 190, 15)
+    served += green(6, 20, 60) + green(6, 120, 60) + green(1, 215, 20) + overlap(1, 215, 20)
     assert skips(served)[1] == 1
-    assert skips(served + overlap(1, 23, 37))[1] == 0            # flashing from 3 s into the opposing through
-    assert skips(served + overlap(1, 20, 40))[1] == 1            # starts with it: the through phase's own overlap
+    assert skips(served + overlap(1, 23, 57) + overlap(1, 123, 57))[1] == 1
 
 
 def test_a_call_never_served_keeps_two_hours_of_greens_between_runs():
@@ -99,9 +108,9 @@ def test_a_call_never_served_keeps_two_hours_of_greens_between_runs():
     assert max(carried[-8:]) <= 2 * 2 * 3600 / 100 + 5
 
 
-@pytest.mark.parametrize("shown, expected", [(False, 1), (True, 0)])
-def test_a_wait_cut_by_two_runs_is_judged_the_same(shown, expected):
-    events = [(at(810), 43, 1), (at(1055), 44, 1)] + green(6, 20, 40) + green(6, 820, 40) + green(6, 910, 40)
-    events += green(1, 1050, 20) + overlap(1, 1050, 20) + (overlap(1, 823, 37) if shown else [])
+@pytest.mark.parametrize("ring_phase, expected", [(2, 1), (6, 0)])
+def test_a_wait_cut_by_two_runs_is_judged_the_same(ring_phase, expected):
+    events = [(at(810), 43, 1), (at(1055), 44, 1)] + green(ring_phase, 20, 40) + green(ring_phase, 820, 40) + green(ring_phase, 910, 40)
+    events += green(1, 1050, 20)
     assert skips(events)[1] == expected
     assert skips(events, cuts=(900,))[1] == expected

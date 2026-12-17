@@ -66,6 +66,10 @@ def _dataset(call_time, green_time, gap=None, system_wide=False):
     # 316 = MAXTIME actual cycle length, used by phase_wait to judge skips
     events += [(_ts("09:00:01"), 1, 316, 120), (_ts("09:00:01"), 2, 316, 120)]
     events += _phase4_wait(call_time, green_time)
+    # phase 3, in phase 4's ring, served every 2 minutes meanwhile: the ring passes phase 4 by
+    for t in pd.date_range(_ts(call_time) + pd.Timedelta(seconds=5), _ts(green_time) - pd.Timedelta(seconds=30), freq="120s"):
+        if not any(_ts(a) - pd.Timedelta(seconds=30) <= t < _ts(b) for a, b in gaps):
+            events += [(t, 1, 1, 3), (t + pd.Timedelta(seconds=10), 1, 7, 3)]
     return _build_raw_df(events)
 
 

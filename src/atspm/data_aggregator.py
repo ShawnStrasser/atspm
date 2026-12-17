@@ -155,7 +155,7 @@ def aggregate_data(conn, aggregation_name, to_sql, **kwargs):
             """
 
     # phase_wait judges a wait by the greens and calls during it (phase_wait.sql). For the waits still open, the next run needs those
-    # logged so far: the greens of each phase and overlap since the device's oldest open wait began (2 hours back at most, all a
+    # logged so far: the greens of each phase since the device's oldest open wait began (2 hours back at most, all a
     # wait is judged by), the one before that, and each phase's last call.
     if aggregation_name == 'phase_wait' and kwargs.get('incremental_run', False):
         previous = (" UNION ALL SELECT DeviceId, TimeStamp, Parameter FROM unmatched_previous WHERE EventId = 969"
@@ -163,8 +163,8 @@ def aggregate_data(conn, aggregation_name, to_sql, **kwargs):
         query += f"""
             INSERT INTO unmatched_events
             WITH seen AS (
-                SELECT DeviceId, TimeStamp, (CASE EventId WHEN 1 THEN 100 WHEN 7 THEN 200 WHEN 61 THEN 400 WHEN 63 THEN 500 ELSE 300 END + Parameter)::INT16 AS Code
-                FROM {kwargs['from_table']} WHERE EventId IN (1, 7, 43, 44, 61, 63) AND Parameter BETWEEN 0 AND 99{previous}
+                SELECT DeviceId, TimeStamp, (CASE EventId WHEN 1 THEN 100 WHEN 7 THEN 200 ELSE 300 END + Parameter)::INT16 AS Code
+                FROM {kwargs['from_table']} WHERE EventId IN (1, 7, 43, 44) AND Parameter BETWEEN 0 AND 99{previous}
             ),
             oldest AS (
                 SELECT w.DeviceId, GREATEST(MIN(w.TimeStamp), ANY_VALUE(n.Newest) - INTERVAL 2 HOUR) AS Since
