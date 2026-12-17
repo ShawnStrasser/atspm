@@ -725,9 +725,9 @@ def test_phase_wait_tsp_relaxed_threshold():
         (base + timedelta(seconds=1430), 1001, 7, 3),           # Green end
         (base + timedelta(seconds=1430.2), 1001, 44, 3),        # Call drop
     ]
-    # Phase 6 is served again and again meanwhile: the signal passes the waiting phase by
+    # Phase 4, in the same ring, is served again and again meanwhile: the ring passes the waiting phase by
     for second in range(5, 1500, 50):
-        raw_events += [(base + timedelta(seconds=second), 1001, 1, 6), (base + timedelta(seconds=second + 20), 1001, 7, 6)]
+        raw_events += [(base + timedelta(seconds=second), 1001, 1, 4), (base + timedelta(seconds=second + 20), 1001, 7, 4)]
 
     raw_df = pd.DataFrame(raw_events, columns=['TimeStamp', 'DeviceId', 'EventId', 'Parameter']).sort_values('TimeStamp', ignore_index=True)
     raw_df['DeviceId'] = raw_df['DeviceId'].astype('int64')
