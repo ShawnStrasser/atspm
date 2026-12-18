@@ -90,6 +90,20 @@ cycle_lengths AS (
     GROUP BY DeviceId, ChangeTime
 ),
 
+-- The pattern in effect (254: free, which keeps no cycle however the last cycle length change reads), for long waits.
+-- Incremental runs add the pattern of earlier runs (synthetic EventId 931, kept by coordination_agg).
+patterns AS (
+    SELECT DeviceId, StartTime AS ChangeTime, EventValue AS Pattern
+    FROM timeline
+    WHERE EventClass = 'Pattern Change' AND IsValid
+{% if incremental_run|default(false) and unmatched|default(false) %}
+    UNION ALL
+    SELECT DeviceId, '-infinity'::TIMESTAMP AS ChangeTime, Parameter AS Pattern
+    FROM unmatched_previous
+    WHERE EventId = 931
+{% endif %}
+),
+
 -- Get preempt intervals and extend by recovery time
 preempt_intervals AS (
     SELECT
@@ -175,7 +189,10 @@ phase_waits_with_cycle AS (
         -- StartTime is enough to know whether any fell in the window - and it stays
         -- linear, where joining on the whole window would be quadratic. At a signal
         -- calling TSP every cycle that product is millions of rows per device.
-        COALESCE(tsp.AdjustTime >= pw.StartTime, FALSE) AS TspFlag
+        COALESCE(tsp.AdjustTime >= pw.StartTime, FALSE) AS TspFlag,
+        -- running free (pattern 254, or no cycle length) at the wait's start or end: no cycle to judge a long wait by
+        (COALESCE(cl_start.CycleLength, 0) = 0 OR COALESCE(cl_end.CycleLength, 0) = 0
+         OR COALESCE(pt_start.Pattern = 254, FALSE) OR COALESCE(pt_end.Pattern = 254, FALSE)) AS IsFree
     FROM phase_waits_flagged pw
     -- ASOF join: find the most recent cycle length change before or at StartTime
     ASOF LEFT JOIN cycle_lengths cl_start 
@@ -189,6 +206,12 @@ phase_waits_with_cycle AS (
     ASOF LEFT JOIN tsp_adjustments tsp
         ON pw.DeviceId = tsp.DeviceId
         AND pw.EndTime >= tsp.AdjustTime
+    ASOF LEFT JOIN patterns pt_start
+        ON pw.DeviceId = pt_start.DeviceId
+        AND pw.StartTime >= pt_start.ChangeTime
+    ASOF LEFT JOIN patterns pt_end
+        ON pw.DeviceId = pt_end.DeviceId
+        AND pw.EndTime >= pt_end.ChangeTime
     WHERE NOT pw.PreemptFlag
 ),
 
@@ -270,7 +293,13 @@ called AS (
 ),
 phase_waits_judged AS (
     SELECT w.*,
-        CASE WHEN w.IsLong = 1 AND p.Phase IS NOT NULL AND c.Phase IS NOT NULL THEN 1 ELSE 0 END AS IsSkipped
+        CASE WHEN w.IsLong = 1 AND p.Phase IS NOT NULL AND c.Phase IS NOT NULL THEN 1 ELSE 0 END AS IsSkipped,
+        -- A long wait: called, not skipped, on a cycle (not free), over long_wait_multiplier cycles (the TSP multiplier
+        -- where a TSP adjustment landed in it, and never under skip_multiplier: only the waits judged for skips qualify)
+        CASE WHEN w.IsLong = 1 AND p.Phase IS NULL AND c.Phase IS NOT NULL AND NOT w.IsFree
+              AND w.Duration > w.EffectiveCycleLength * GREATEST({{long_wait_multiplier}}, {{skip_multiplier}},
+                                                                 CASE WHEN w.TspFlag THEN {{tsp_skip_multiplier}} ELSE 0 END)
+             THEN 1 ELSE 0 END AS IsLongWait
     FROM phase_waits_classified w
     LEFT JOIN passed_by p ON p.DeviceId = w.DeviceId AND p.Phase = w.Phase AND p.StartTime = w.StartTime
     LEFT JOIN called c ON c.DeviceId = w.DeviceId AND c.Phase = w.Phase AND c.StartTime = w.StartTime
@@ -284,6 +313,7 @@ SELECT
     AVG(Duration) AS AvgPhaseWait,
     MAX(Duration) AS MaxPhaseWait,
     SUM(IsSkipped) AS TotalSkips,
-    COUNT(*)::INT32 AS Samples
+    COUNT(*)::INT32 AS Samples,
+    SUM(IsLongWait) AS TotalLongWaits
 FROM phase_waits_judged
 GROUP BY 1, 2, 3
