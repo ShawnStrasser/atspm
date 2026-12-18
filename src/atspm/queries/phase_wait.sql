@@ -4,10 +4,11 @@
 -- This measure filters phase wait events from the timeline and:
 -- 1. Excludes phase waits occurring during or within N minutes after a preempt
 -- 2. Identifies skipped phases: the wait is longer than 1.5× the cycle length, and
---    a. the phase's own call was logged (43 or 44) during the wait or in the skip_call_minutes before it. A call held on
---       for longer logs nothing, and cannot be told from a phase on recall or one whose call end was lost; and
+--    a. the phase was called: its call was on during the wait (a 43 not yet followed by a 44, or a 43 or 44 logged in
+--       the wait), and that call came on within skip_call_hours before the wait ended. A call on for longer is a phase on
+--       recall, a stuck detector or a lost call end, and cannot be told from a skip; and
 --    b. its ring passed it by: another phase of the same ring (1-4, 5-8, ...) was green during the wait, then started green
---       again. A ring whose round is longer than the cycle on file (every phase running to its max, one phase held long,
+--       again, or held green for 3 cycles (5 minutes at least) during the wait. A ring whose round is longer than the cycle on file (every phase running to its max, one phase held long,
 --       free overnight) serves every phase once a round: each wait is long, and no phase is skipped. Phases of the other
 --       ring run beside it and say nothing about it. A flashing yellow arrow during the wait changes nothing: the phase's
 --       own green was still not served.
@@ -27,7 +28,7 @@
 --   skip_multiplier: Threshold multiplier for skipped phase detection
 --   tsp_skip_multiplier: Threshold multiplier used in place of skip_multiplier when
 --                        a TSP adjustment occurred during the wait
---   skip_call_minutes: How long before a wait its phase's last logged call may be for the wait to be a skip
+--   skip_call_hours: How long before a wait ends its phase's call may have come on for the wait to be a skip
 --   controller_type: Controller type string (case-insensitive). When 'maxtime', 
 --                    uses ActualCycleLength (EventId 316) instead of CycleLength (EventId 132)
 
@@ -70,9 +71,11 @@ WITH cycle_length_events AS (
     -- Synthetic EventId 932 stores the last known CycleLength
     -- Synthetic EventId 933 stores the last known ActualCycleLength (MAXTIME)
     UNION ALL
+    -- It is the cycle in force when this run begins, so it holds from before any wait still open: stamped at the
+    -- previous run's last event, it would leave a wait that began before that without a cycle (assumed_cycle_length).
     SELECT 
         DeviceId,
-        TimeStamp AS ChangeTime,
+        '-infinity'::TIMESTAMP AS ChangeTime,
         Parameter AS CycleLength,
         FALSE AS IsFree
     FROM unmatched_previous
@@ -97,6 +100,23 @@ preempt_intervals AS (
         COALESCE(EndTime, StartTime) + INTERVAL '{{preempt_recovery_seconds}}' SECOND AS ExclusionEnd
     FROM timeline
     WHERE EventClass = 'Preempt' AND IsValid
+{% if incremental_run|default(false) and unmatched|default(false) %}
+    -- Preempts of earlier runs (synthetic EventId 969, Parameter 500 + number for 102, 600 + number for 104), paired with
+    -- this run's ends, so a wait that ends in this run is left out for a preempt the run before saw
+    UNION ALL
+    SELECT DeviceId, TimeStamp, COALESCE(CASE WHEN NextKind = 6 THEN NextTime END, TimeStamp) + INTERVAL '{{preempt_recovery_seconds}}' SECOND
+    FROM (
+        SELECT *, LEAD(Kind) OVER w AS NextKind, LEAD(TimeStamp) OVER w AS NextTime
+        FROM (
+            SELECT DeviceId, TimeStamp, Parameter % 100 AS Number, Parameter // 100 AS Kind FROM unmatched_previous
+            WHERE EventId = 969 AND Parameter // 100 IN (5, 6)
+            UNION ALL
+            SELECT DeviceId, TimeStamp, Parameter, CASE EventId WHEN 102 THEN 5 ELSE 6 END FROM {{from_table}} WHERE EventId IN (102, 104)
+        )
+        WINDOW w AS (PARTITION BY DeviceId, Number ORDER BY TimeStamp, Kind)
+    )
+    WHERE Kind = 5 AND TimeStamp < (SELECT MIN(TimeStamp) FROM {{from_table}})
+{% endif %}
 ),
 
 -- Get TSP adjustment events. Unlike a preempt these are not excluded: TSP delays
@@ -190,10 +210,10 @@ phase_waits_classified AS (
     FROM phase_waits_with_cycle
 ),
 
--- What the long waits are judged by. Kind 1 = green start, 2 = green end, 3 = call on or off.
+-- What the long waits are judged by. Kind 1 = green start, 2 = green end, 3 = call on, 4 = call off.
 -- Incremental runs add those of earlier runs a wait still open began before (synthetic EventId 969, Parameter = kind * 100 + phase).
 service_events AS MATERIALIZED (
-    SELECT DeviceId, TimeStamp, Parameter AS Phase, CASE EventId WHEN 1 THEN 1 WHEN 7 THEN 2 ELSE 3 END AS Kind
+    SELECT DeviceId, TimeStamp, Parameter AS Phase, CASE EventId WHEN 1 THEN 1 WHEN 7 THEN 2 WHEN 43 THEN 3 ELSE 4 END AS Kind
     FROM {{from_table}} WHERE EventId IN (1, 7, 43, 44)
 {% if incremental_run|default(false) and unmatched|default(false) %}
     UNION ALL
@@ -201,7 +221,10 @@ service_events AS MATERIALIZED (
 {% endif %}
 ),
 greens AS (
-    SELECT DeviceId, Phase, TimeStamp AS GreenStart, CASE WHEN NextKind = 2 THEN NextTime END AS GreenEnd
+    -- GreenEnd is null only for a green still on at the end of the events; one whose end was lost (another green start
+    -- comes next) counts at its start only
+    SELECT DeviceId, Phase, TimeStamp AS GreenStart,
+        CASE WHEN NextKind = 2 THEN NextTime WHEN NextKind = 1 THEN TimeStamp END AS GreenEnd
     FROM (
         SELECT *, LEAD(Kind) OVER w AS NextKind, LEAD(TimeStamp) OVER w AS NextTime
         FROM service_events WHERE Kind IN (1, 2)
@@ -213,7 +236,8 @@ long_waits AS MATERIALIZED (
     -- judged by its last 2 hours at most, so a wait open for days keeps no more than that between runs (data_aggregator.py)
     SELECT *, GREATEST(StartTime, EndTime - INTERVAL 2 HOUR) AS JudgeFrom FROM phase_waits_classified WHERE IsLong = 1
 ),
--- Long waits during which another phase of the same ring was green, then started green again
+-- Long waits during which another phase of the same ring was green, then started green again, or was held green for
+-- 3 cycles (5 minutes at least). A green with no logged end is not taken as held.
 passed_by AS (
     SELECT DISTINCT DeviceId, Phase, StartTime
     FROM (
@@ -223,13 +247,26 @@ passed_by AS (
             AND g.GreenStart < w.EndTime AND COALESCE(g.GreenEnd, w.EndTime) > w.JudgeFrom
         GROUP BY w.DeviceId, w.Phase, w.StartTime, g.Phase
         HAVING COUNT(*) >= 2
+        UNION ALL
+        SELECT w.DeviceId, w.Phase, w.StartTime
+        FROM long_waits w
+        JOIN greens g ON g.DeviceId = w.DeviceId AND g.Phase <> w.Phase AND (g.Phase - 1) // 4 = (w.Phase - 1) // 4
+            AND g.GreenEnd IS NOT NULL AND g.GreenStart < w.EndTime AND g.GreenEnd > w.JudgeFrom
+        WHERE date_diff('millisecond', GREATEST(g.GreenStart, w.JudgeFrom), LEAST(g.GreenEnd, w.EndTime)) / 1000.0
+              >= GREATEST(3 * w.EffectiveCycleLength, 300)
     )
 ),
+-- Long waits whose phase was called: the last call event by the wait's end is a 43 or falls in the wait, and the
+-- last 43 came on within skip_call_hours of the wait's end
 called AS (
-    SELECT DISTINCT w.DeviceId, w.Phase, w.StartTime
+    SELECT w.DeviceId, w.Phase, w.StartTime
     FROM long_waits w
-    JOIN service_events c ON c.DeviceId = w.DeviceId AND c.Phase = w.Phase AND c.Kind = 3
-        AND c.TimeStamp <= w.EndTime AND c.TimeStamp >= w.StartTime - INTERVAL '{{skip_call_minutes}}' MINUTE
+    ASOF JOIN (SELECT DeviceId, Phase, TimeStamp FROM service_events WHERE Kind = 3) o
+        ON o.DeviceId = w.DeviceId AND o.Phase = w.Phase AND w.EndTime >= o.TimeStamp
+    ASOF JOIN (SELECT DeviceId, Phase, TimeStamp, Kind FROM service_events WHERE Kind IN (3, 4)) l
+        ON l.DeviceId = w.DeviceId AND l.Phase = w.Phase AND w.EndTime >= l.TimeStamp
+    WHERE o.TimeStamp >= w.EndTime - INTERVAL '{{skip_call_hours}}' HOUR
+      AND (l.Kind = 3 OR l.TimeStamp >= w.StartTime)
 ),
 phase_waits_judged AS (
     SELECT w.*,

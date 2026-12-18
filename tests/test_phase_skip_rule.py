@@ -1,6 +1,6 @@
 """
-A long phase wait is a skip only when the phase was called and its ring passed it by: another phase of the ring green, then green
-again.
+A long phase wait is a skip only when the phase was called, its call on for no more than 12 hours, and its ring passed it by: another
+phase of the ring green, then green again, or held green for 3 cycles.
 
 Bryan, TX, December 2026: a signal whose detectors all failed ran every phase to its max, so each round took 145-200 s on a
 90 s cycle, and each phase counted about 450 skips in 14 days while it was served every round.
@@ -83,12 +83,65 @@ def test_one_long_round_that_serves_every_phase_skips_none():
     assert set(skips(events).values()) == {0}
 
 
-def test_a_phase_with_no_call_logged_for_long_is_not_skipped():
-    events = [(at(10), 43, 4)] + green(4, 20, 20)                # its call never ends, 40 minutes before the long wait
+def called_green(phase, start, seconds):
+    """A green its own call brought: the device keeps logging calls, as every real one does."""
+    return [(at(start - 2), 43, phase), (at(start + 1), 44, phase)] + green(phase, start, seconds)
+
+
+def held_call(call_second):
+    """Phase 4 called at call_second and served at 2450 s, after its ring ran phase 2 twice."""
+    events = [(at(call_second), 43, 4)] + green(4, 20, 20)
     for second in range(100, 2400, 90):
-        events += green(2, second, 30) + (green(4, second + 40, 20) if second < 2200 else [])
-    events += green(4, 2450, 20)
+        events += called_green(2, second, 30) + (green(4, second + 40, 20) if second < 2200 else [])
+    return events + green(4, 2450, 20)
+
+
+def test_a_call_held_on_for_40_minutes_is_skipped():
+    assert skips(held_call(10))[4] == 1
+
+
+def test_a_call_ended_before_the_wait_is_not_skipped():
+    assert skips(held_call(10) + [(at(2230), 44, 4)])[4] == 0
+
+
+def test_a_call_held_on_for_more_than_12_hours_is_not_skipped():
+    assert skips(held_call(-13 * 3600))[4] == 0
+
+
+@pytest.mark.parametrize("hours, expected", [(11, 1), (13, 0)])
+def test_a_call_carried_between_runs_counts_for_12_hours(hours, expected):
+    events = [(at(10), 43, 4)]
+    for second in range(20, hours * 3600, 100):
+        events += called_green(2, second, 60)
+    events += green(4, hours * 3600 + 30, 20)
+    assert skips(events, cuts=range(3600, hours * 3600, 3600))[4] == expected
+
+
+def test_a_call_ended_in_an_earlier_run_is_not_skipped():
+    events = [(at(10), 43, 4), (at(950), 44, 4)]
+    for second in range(20, 3 * 3600, 100):
+        events += called_green(2, second, 60)
+    events += green(4, 3 * 3600 + 30, 20)
+    assert skips(events, cuts=range(900, 3 * 3600, 900)).get(4, 0) == 0
+
+
+def test_a_phase_waiting_while_its_ring_is_held_green_is_skipped():
+    """Phase 2 held green 400 s, 4 cycles of 100 s, while phase 4 was called: the ring never came round, and 4 was not served."""
+    events = [(at(30), 43, 4), (at(520), 44, 4)] + green(4, 0, 20) + green(2, 40, 400) + green(4, 500, 20)
+    assert skips(events)[4] == 1
+
+
+def test_a_green_with_no_logged_end_is_not_taken_as_held():
+    events = [(at(30), 43, 4), (at(520), 44, 4)] + green(4, 0, 20) + [(at(40), 1, 2)] + green(4, 500, 20)
     assert skips(events)[4] == 0
+
+
+def test_a_green_whose_end_was_lost_counts_at_its_start_only():
+    """Villa Maria & WJB, Dec 2026: a phase 4 green from Dec 8 with no end logged made every later wait look passed by."""
+    events = [(at(5), 1, 2)] + called_green(1, 300, 10) + [(at(330), 43, 1), (at(565), 44, 1)]
+    events += green(2, 320, 60) + green(3, 390, 20) + green(1, 560, 10)
+    assert skips(events)[1] == 0
+    assert skips(events + green(2, 420, 60))[1] == 1
 
 
 def test_a_left_turn_passed_by_while_its_arrow_flashes_is_skipped():
@@ -114,3 +167,18 @@ def test_a_wait_cut_by_two_runs_is_judged_the_same(ring_phase, expected):
     events += green(1, 1050, 20)
     assert skips(events)[1] == expected
     assert skips(events, cuts=(900,))[1] == expected
+
+
+def test_a_preempt_in_the_run_before_leaves_out_a_wait_that_ends_in_the_next():
+    """Texas & Villa Maria, Jan 24 2025, 1:15 PM: preempt 1 at 1:13, phase 1's wait ended just after the run's end."""
+    events = [(at(850), 43, 4), (at(1110), 44, 4), (at(860), 102, 1), (at(890), 104, 1)]
+    events += called_green(2, 870, 40) + called_green(2, 960, 40) + green(4, 1100, 20)
+    assert skips(events).get(4, 0) == 0
+    assert skips(events, cuts=(900,)).get(4, 0) == 0
+
+
+def test_a_wait_across_a_cut_is_judged_by_the_cycle_on_file():
+    """Over 1.5 cycles of 100 s but under 1.5 x the assumed 140 s: a skip in one run and in two."""
+    events = [(at(875), 43, 4), (at(1065), 44, 4)] + called_green(2, 880, 40) + called_green(2, 960, 40) + green(4, 1055, 20)
+    assert skips(events)[4] == 1
+    assert skips(events, cuts=(900,))[4] == 1
