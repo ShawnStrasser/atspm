@@ -77,7 +77,7 @@ AGGREGATION_PARAMS = {
     'coordination_agg': set(),
     'ped': {'seconds_between_actuations', 'return_volumes'},
     'ped_delay': set(),
-    'phase_wait': {'preempt_recovery_seconds', 'assumed_cycle_length', 'skip_multiplier', 'tsp_skip_multiplier', 'skip_call_minutes'},
+    'phase_wait': {'preempt_recovery_seconds', 'assumed_cycle_length', 'skip_multiplier', 'tsp_skip_multiplier', 'skip_call_hours'},
     'timeline': {'maxtime', 'min_duration', 'cushion_time', 'max_event_gap_seconds', 'live', 'live_transform'},
 }
 
@@ -995,9 +995,9 @@ class SignalDataProcessor:
                     # excluded the way preempts are.
                     if 'tsp_skip_multiplier' not in params:
                         params['tsp_skip_multiplier'] = 2.0
-                    # A call last logged longer before the wait than this is held on (recall, a lost call end): not a skip
-                    if 'skip_call_minutes' not in params:
-                        params['skip_call_minutes'] = 15
+                    # A call on longer than this before the wait ends is held on (recall, a stuck detector, a lost call end): not a skip
+                    if 'skip_call_hours' not in params:
+                        params['skip_call_hours'] = 12
 
                 #######################
                 ### Timeline ###
