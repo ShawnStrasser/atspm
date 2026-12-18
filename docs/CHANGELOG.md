@@ -2,6 +2,10 @@
 
 ### Unreleased
 
+#### New Features:
+
+- **`phase_wait` counts long waits** (new column `TotalLongWaits`, new param `long_wait_multiplier`, default 2.0): a wait of a called phase that was not passed by (not a skip), over `long_wait_multiplier` cycles (never under `skip_multiplier`, the TSP multiplier where a TSP adjustment landed in it). A wait running free (plan 254 at its start or end, or a cycle of 0) is not judged, as a stale cycle length is kept through free running. An app's own `phase_wait` table without the column is left as it is.
+
 #### Breaking Changes:
 
 - **`split_failures` judges each lane by itself, and a phase's cycle fails when any of its lanes fails.** The lanes were judged together, on whenever any lane was on, so one lane could fill the green and another the red, and failures climbed with the number of lanes: at 626 ODOT phases over five weekdays, two lanes failed 4.0% of cycles judged together and 2.4% by lane, three or more 9.5% and 3.8%, with one lane 2.5% either way. `Green_Occupancy` and `Red_Occupancy` are unchanged, still those of all the lanes together.
