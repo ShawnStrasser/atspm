@@ -77,7 +77,8 @@ AGGREGATION_PARAMS = {
     'coordination_agg': set(),
     'ped': {'seconds_between_actuations', 'return_volumes'},
     'ped_delay': set(),
-    'phase_wait': {'preempt_recovery_seconds', 'assumed_cycle_length', 'skip_multiplier', 'tsp_skip_multiplier', 'skip_call_hours'},
+    'phase_wait': {'preempt_recovery_seconds', 'assumed_cycle_length', 'skip_multiplier', 'tsp_skip_multiplier', 'skip_call_hours',
+                   'long_wait_multiplier'},
     'timeline': {'maxtime', 'min_duration', 'cushion_time', 'max_event_gap_seconds', 'live', 'live_transform'},
 }
 
@@ -998,6 +999,9 @@ class SignalDataProcessor:
                     # A call on longer than this before the wait ends is held on (recall, a stuck detector, a lost call end): not a skip
                     if 'skip_call_hours' not in params:
                         params['skip_call_hours'] = 12
+                    # A called wait over this many cycles that was not skipped is a long wait (TotalLongWaits); free waits are not judged
+                    if 'long_wait_multiplier' not in params:
+                        params['long_wait_multiplier'] = 2.0
 
                 #######################
                 ### Timeline ###

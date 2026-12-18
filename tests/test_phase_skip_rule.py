@@ -26,11 +26,11 @@ def overlap(number, start, seconds):
     return [(at(start), 61, number), (at(start + seconds), 63, number), (at(start + seconds + 4), 64, number)]
 
 
-def skips(events, cuts=(), carried_rows=None):
-    """Phase -> skips, in one run or in runs cut at these seconds."""
+def skips(events, cuts=(), carried_rows=None, column="TotalSkips", pattern=1):
+    """Phase -> skips (or another phase_wait count), in one run or in runs cut at these seconds."""
     last = int(max((e[0] - T0).total_seconds() for e in events))
     heartbeat = [(at(s), 82 if s % 20 else 81, 5) for s in range(0, last + 10, 10)]      # the log never falls silent
-    raw = pd.DataFrame(events + heartbeat + [(at(0), 132, 100), (at(-1), 131, 1)], columns=["TimeStamp", "EventId", "Parameter"]).assign(DeviceId=1)
+    raw = pd.DataFrame(events + heartbeat + [(at(0), 132, 100), (at(-1), 131, pattern)], columns=["TimeStamp", "EventId", "Parameter"]).assign(DeviceId=1)
     raw = raw.astype({"DeviceId": "int64", "EventId": "int16", "Parameter": "int16"}).sort_values("TimeStamp", ignore_index=True)
     edges = [raw["TimeStamp"].min(), *[at(c) for c in cuts], raw["TimeStamp"].max() + pd.Timedelta(seconds=1)]
     unmatched = pd.DataFrame(columns=["TimeStamp", "DeviceId", "EventId", "Parameter", "IsValid"])
@@ -46,7 +46,7 @@ def skips(events, cuts=(), carried_rows=None):
                                                                 "skip_multiplier": 1.5}}], **carried) as processor:
             processor.load()
             processor.aggregate()
-            for phase, n in processor.conn.query("SELECT Phase, SUM(TotalSkips)::INT FROM phase_wait GROUP BY 1").fetchall():
+            for phase, n in processor.conn.query(f"SELECT Phase, SUM({column})::INT FROM phase_wait GROUP BY 1").fetchall():
                 found[phase] = found.get(phase, 0) + n
             if cuts:
                 unmatched = processor.conn.query("SELECT * FROM unmatched_events").df()
@@ -182,3 +182,32 @@ def test_a_wait_across_a_cut_is_judged_by_the_cycle_on_file():
     events = [(at(875), 43, 4), (at(1065), 44, 4)] + called_green(2, 880, 40) + called_green(2, 960, 40) + green(4, 1055, 20)
     assert skips(events)[4] == 1
     assert skips(events, cuts=(900,))[4] == 1
+
+
+def long_rounds():
+    """Every phase called and served once a round of 300 s on a 100 s cycle: no skips, each wait about 2.5 cycles."""
+    events = [(at(1), 43, phase) for phase in (1, 2, 3, 4)]
+    for round_start in range(0, 3000, 300):
+        for n, phase in enumerate((1, 2, 3, 4)):
+            events += green(phase, round_start + 5 + 60 * n, 50)
+    return events
+
+
+def test_a_called_wait_over_two_cycles_that_is_not_skipped_is_a_long_wait():
+    events = long_rounds()
+    assert set(skips(events).values()) == {0}
+    long = skips(events, column="TotalLongWaits")
+    assert len(long) == 4 and all(n >= 2 for n in long.values())
+
+
+def test_a_wait_while_free_is_not_a_long_wait():
+    assert set(skips(long_rounds(), column="TotalLongWaits", pattern=254).values()) == {0}
+
+
+def test_a_wait_while_free_since_an_earlier_run_is_not_a_long_wait():
+    assert set(skips(long_rounds(), cuts=(900, 1800), column="TotalLongWaits", pattern=254).values()) == {0}
+
+
+def test_a_skipped_wait_is_not_also_a_long_wait():
+    events = held_call(10)
+    assert skips(events)[4] == 1 and skips(events, column="TotalLongWaits")[4] == 0
