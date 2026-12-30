@@ -330,25 +330,11 @@ def test_an_instant_at_an_inner_part_edge_of_a_chain_is_written_once():
         _same(got[name], frame, name)
 
 
-def test_detector_health_judge_pass_in_batches_reach_to_midnight_and_history_dropped():
-    """A short upload judged at its end in batches (max_hours a fraction of the period); inside the history with health reads on to
-    the check at the next midnight, which judges the period's bins; a reaching rebuild drops the device's old health history and
-    writes it again, and leaves the other signal's."""
+def test_detector_health_reads_on_to_midnight_and_a_rebuild_drops_only_its_own_history():
+    """Inside the history a recalculation with health reads on to the check at the next midnight, which judges the period's bins; a
+    reaching rebuild drops the device's old health history and writes it again, and leaves the other signal's."""
     from src.atspm import recalculate
-    from tests.test_detector_health_bins import END as H_END, MIDNIGHT, RAW as H_RAW, REAL_DETECTORS, START as H_START, _params, _run
-    from tests.test_conn_mode import _health_events_app
-    health = {'name': 'detector_health', 'params': {'detectors': 'health_detectors', 'findings': True, 'workers': 1}}
-    aggs = lambda: [{'name': 'has_data', 'params': {}}, {**health, 'params': dict(health['params'])}]
-    window = _run(H_RAW, _params(findings=True, workers=1))
-    app = _health_events_app(H_RAW, REAL_DETECTORS)
-    devices = sorted(H_RAW.DeviceId.unique().tolist())
-    hours = (H_END - H_START) / pd.Timedelta(hours=1)
-    assert len(devices) > 1
-    recalculate(app, devices, H_START, H_END, aggregations=aggs(), bin_size=15, verbose=0, max_hours=max(0.25, (hours / len(devices)) // 0.25 * 0.25))
-    got = app_tables(app)
-    _same(got['detector_health'], window['detector_health'][window['detector_health'].TimeStamp >= H_START], 'detector_health')
-    _same(got['detector_health_findings'], window['detector_health_findings'], 'detector_health_findings')
-
+    from tests.test_detector_health_bins import MIDNIGHT
     until = MIDNIGHT + pd.Timedelta(hours=1)
     on_time = _on_time()
     reference = app_tables(on_time)

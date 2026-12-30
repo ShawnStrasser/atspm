@@ -41,7 +41,7 @@ def _log(device, rates=None, dets=range(1, 7), a=T0, b=END):
                 parts += [(on, 82, d), (on + np.timedelta64(300, 'ms'), 81, d)]
     f = pd.concat([pd.DataFrame({'TimeStamp': np.asarray(t, 'datetime64[ns]'), 'EventId': e, 'Parameter': p}) for t, e, p in parts], ignore_index=True)
     f.insert(1, 'DeviceId', device)
-    f = f[f['TimeStamp'].dt.hour.isin(HOURS)]
+    f = f[f['TimeStamp'].dt.hour.isin(HOURS) | (f['TimeStamp'] >= b - pd.Timedelta(minutes=2))]     # and to the end: a run is judged there
     return f.astype({'EventId': 'int16', 'Parameter': 'int16'}).sort_values('TimeStamp', kind='stable').reset_index(drop=True)
 
 
@@ -204,7 +204,7 @@ def test_the_days_kept():
     move_state(app, health_det_history=past, verbose=0)
     _conn_runs(app, [END + HOUR], start=END - DAY)
     kept = app.execute('SELECT min(TimeStamp), max(TimeStamp) FROM atspm.health_det_history').fetchall()[0]
-    assert kept == (END + HOUR - (3 + 28 + 1) * DAY, END - DAY + HOURS[-1] * HOUR)
+    assert kept == (END + HOUR - (3 + 28 + 1) * DAY, END - HOUR)
 
 
 @pytest.mark.parametrize('days', [-1, 2.5])
