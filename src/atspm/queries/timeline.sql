@@ -81,7 +81,24 @@ UncommonEvents AS MATERIALIZED
 {{ paired_event('AdvanceWarningOverlap', 71, 72) }},
 {{ paired_event('AdvanceWarningPhase', 55, 56) }},
 {{ paired_event('FYA', 32, 33) }},
-{{ paired_event('Green', 1, 7, source=from_table, carried_end=966) }},
+{{ paired_event('GreenPaired', 1, 7, source=from_table, carried_end=966) }},
+-- A green is over once its phase logs the end of its yellow (9) or its red clearance (10, 11). One that runs on past them lost
+-- its own end (7), and the start of the phase's next green too, so it was drawn to the end of that one: invalid, its end is not known.
+PhaseClearances AS (
+	SELECT TimeStamp, DeviceID, Parameter FROM {{from_table}} WHERE EventId IN (9, 10, 11)
+	{%- if unmatched %}
+	-- For a green still open from earlier runs: the phase's last yellow and red ends (967, 968). An open red clearance (10) is in the events.
+	UNION ALL
+	SELECT TimeStamp, DeviceID, Parameter FROM unmatched_previous WHERE EventId IN (967, 968)
+	{%- endif %}
+),
+Green AS (
+	SELECT g.TimeStamp, g.DeviceID, g.EventID, g.Parameter, g.EndTime,
+	       g.IsValid AND NOT COALESCE(c.TimeStamp < g.EndTime, FALSE) AS IsValid
+	FROM GreenPaired g
+	ASOF LEFT JOIN PhaseClearances c
+		ON g.DeviceID = c.DeviceID AND g.Parameter = c.Parameter AND g.TimeStamp < c.TimeStamp
+),
 -- Phase yellow/red clearance intervals over 10 seconds indicate bad data, so flag them invalid.
 {{ paired_event('Yellow', 8, 9, max_duration=10, source=from_table, carried_end=967) }},
 {{ paired_event('Red', 10, 11, max_duration=10, source=from_table, carried_end=968) }},

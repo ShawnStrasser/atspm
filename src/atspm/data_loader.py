@@ -314,10 +314,15 @@ def load_data(conn,
                 if key == 'df_or_path':
                     # An alarm or flash state holds until the device's next one, and that can be any time later.
                     # A detector stays on the known list for as long as actuations was told.
+                    # has_data's rows (970 to 999) go together, by the signal's last event (970): its memory of the last bins (997) is
+                    # older than that event, and a signal remembered without it reads its silence as received.
                     event_id = _build_column_expression(column_map, 'EventId', use_alias=False)
+                    device_id = _build_column_expression(column_map, 'DeviceId', use_alias=False)
                     known_days = max_days_old if known_detector_days is None else known_detector_days
                     where_clause = (f" WHERE CASE WHEN {event_id} IN (173, 174, 175) THEN TRUE"
                                     f" WHEN {event_id} = 956 THEN {timestamp_filter} > TIMESTAMP '{min_timestamp}' - INTERVAL '{known_days} days' - INTERVAL 1 DAY"
+                                    f" WHEN {event_id} BETWEEN 970 AND 999 THEN {device_id} IN (SELECT {device_id} FROM {reference}"
+                                    f" WHERE {event_id} = 970 AND {timestamp_filter} > TIMESTAMP '{min_timestamp}' - INTERVAL '{max_days_old} days')"
                                     f" ELSE {timestamp_filter} > TIMESTAMP '{min_timestamp}' - INTERVAL '{max_days_old} days' END")
                     parameter_select = _build_column_expression(column_map, 'Parameter')
                     # Check if IsValid column exists (for incremental processing with has_data validity tracking)

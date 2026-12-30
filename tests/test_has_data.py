@@ -259,3 +259,24 @@ def test_to_sql_gives_only_the_three_columns():
     with SignalDataProcessor(to_sql=True, bin_size=15, verbose=0, aggregations=[HAS_DATA]) as p:
         sql = p.run()['has_data']
     assert "Kind = 'score'" in sql and 'CREATE TABLE has_data' in sql
+
+
+def test_a_silent_signal_is_forgotten_all_at_once(tmp_path):
+    """Its memory of the last bins (997) is older than its last event (970). Dropped row by row at max_days_old, the memory went first, and
+    the hours until the last event went too read as received."""
+    state = str(tmp_path / 'state.parquet')
+    settings = {'df_or_path': state, 'max_days_old': 2, 'first_run': True}
+    events = pd.concat([cycles(0, 120), cycles(0, 3 * 1440, device='B')], ignore_index=True)
+    days = [T0 + pd.Timedelta(hours=h) for h in range(0, 73, 1)]
+    found = []
+    for a, b in zip(days, days[1:]):
+        part = events[(events.TimeStamp >= a) & (events.TimeStamp < b)].reset_index(drop=True)
+        with SignalDataProcessor(raw_data=part, detector_config=CONFIG, bin_size=15, verbose=0, unmatched_event_settings=settings,
+                                 aggregations=[HAS_DATA]) as p:
+            p.load()
+            p.aggregate()
+            found.append(p.conn.execute("SELECT * FROM has_data WHERE DeviceId = 'A'").df())
+            p.conn.execute(f"COPY unmatched_events TO '{state}' (FORMAT PARQUET)")
+    found = pd.concat(found, ignore_index=True)
+    assert (found.TimeStamp < T0 + pd.Timedelta(hours=2)).all(), found[found.TimeStamp >= T0 + pd.Timedelta(hours=2)]
+    assert len(found) == 8
