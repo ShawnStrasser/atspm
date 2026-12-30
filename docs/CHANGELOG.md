@@ -2,7 +2,7 @@
 
 ### Version 3.2.0 (December 30, 2026)
 
-Every measure's rows are unchanged, but for `has_data`'s and `coordination_agg`'s fixes below. Needs `atspm-detector` 2.2.0.
+Results change for `split_failures`, `phase_wait`'s skips, ped delay, `timeline`, `has_data` and `coordination_agg`, as told below. Needs `atspm-detector` 2.4.0.
 
 #### Breaking Changes:
 
