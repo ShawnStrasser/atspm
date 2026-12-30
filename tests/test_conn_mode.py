@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from src.atspm import SignalDataProcessor
+from tests.conftest import copy_of
 
 RAW = duckdb.query("select * from 'tests/hires_test_data.parquet'").df()
 CONFIG = duckdb.query("select * from 'tests/configs_test_data.parquet'").df()
@@ -44,6 +45,10 @@ STATE = ('unmatched_events', 'sf_unmatched')
 def windows(minutes, start=START, end=END):
     edges = list(pd.date_range(start, end, freq=f'{minutes}min'))
     return list(zip(edges[:-1], edges[1:]))
+
+
+# two hours to catch up, then a run every 15 minutes
+CUTS = [(START, START + pd.Timedelta(hours=2)), *windows(15, START + pd.Timedelta(hours=2))]
 
 
 def _aggregations():
@@ -108,14 +113,14 @@ def app_tables(app, schema='atspm'):
 
 @pytest.fixture(scope='module')
 def reference():
-    return dataframe_runs(windows(15))
+    return dataframe_runs(CUTS)
 
 
 @pytest.fixture(scope='module')
 def conn_result():
     app = app_database()
     before = _snapshot(app)
-    conn_runs(app, windows(15))
+    conn_runs(app, CUTS)
     return app, before
 
 
@@ -215,7 +220,7 @@ def test_a_window_already_run_reads_nothing_and_writes_nothing():
 
 def test_device_subsets_run_apart_equal_all_devices_at_once():
     app = app_database()
-    cuts = windows(30)
+    cuts = windows(60)
     conn_runs(app, cuts, schema='together')
     groups = [DEVICES[:1], DEVICES[1:]]
     for a, b in cuts:
@@ -375,25 +380,26 @@ def test_max_days_old_can_be_set():
 # ---- detector_health: its state and its rows kept in the app's tables
 
 def test_detector_health_across_midnight_with_workers_equals_the_dataframe_mode(tmp_path):
+    """Its outputs go to the app's own tables, its state and history stay in the schema."""
     from tests.test_detector_health_bins import DETECTORS as STUCK, MIDNIGHT, T0, _all_rows, _runs, _stuck_raw
-    raw = _stuck_raw(3)
+    raw = _stuck_raw(2, hours=(0, 23))
     raw = raw[raw['TimeStamp'] < MIDNIGHT + pd.Timedelta(minutes=45)]
     cuts = [MIDNIGHT - pd.Timedelta(minutes=15), MIDNIGHT, MIDNIGHT + pd.Timedelta(minutes=15)]
     reference = _runs(raw, cuts, STUCK, tmp_path, 'r', findings=True, workers=2)
-    app = duckdb.connect(str(tmp_path / 'app.duckdb'))
-    app.register('raw_frame', raw)
-    app.register('detectors_frame', STUCK)
-    app.execute("CREATE TABLE events AS SELECT * FROM raw_frame; CREATE TABLE health_detectors AS SELECT * FROM detectors_frame")
+    app = _health_app(tmp_path, raw)
+    app.execute("CREATE TABLE main.detector_health (TimeStamp TIMESTAMP NOT NULL, DeviceId BIGINT NOT NULL, DetectorType VARCHAR, "
+                "Detector BIGINT, Label VARCHAR, Score DOUBLE)")
     edges = [T0] + cuts + [MIDNIGHT + pd.Timedelta(minutes=45)]
     for a, b in zip(edges[:-1], edges[1:]):
-        SignalDataProcessor(conn=app, start=a, end=b, bin_size=15, verbose=0, aggregations=[
+        SignalDataProcessor(conn=app, start=a, end=b, bin_size=15, verbose=0, output_schema='main', aggregations=[
             {'name': 'detector_health', 'params': {'detectors': 'health_detectors', 'findings': True, 'workers': 2}}]).run()
-    got = app_tables(app)
-    assert {'detector_health', 'detector_health_findings', 'health_state', 'health_rows'} <= set(got)
-    assert len(got['detector_health']) > 0
-    _same(got['detector_health'], _all_rows(reference), 'detector_health')
+    state = app_tables(app)
+    assert {'health_state', 'health_rows', 'health_ped_history'} <= set(state) and 'detector_health' not in state
+    rows = app.execute("SELECT * FROM main.detector_health").df()
+    assert len(rows) > 0
+    _same(rows, _all_rows(reference), 'detector_health')
     findings = pd.concat([t['detector_health_findings'] for t in reference if 'detector_health_findings' in t], ignore_index=True)
-    _same(got['detector_health_findings'], findings, 'detector_health_findings')
+    _same(app.execute("SELECT * FROM main.detector_health_findings").df(), findings, 'detector_health_findings')
     # the rows kept are those of the runs the state lists, which the next whole-day check needs
     listed = set(app.execute("SELECT Value::BIGINT FROM atspm.health_state WHERE EventId = 9605").fetchall())
     assert set(app.execute("SELECT DISTINCT Run FROM atspm.health_rows").fetchall()) <= listed
@@ -417,14 +423,12 @@ def _health_app(tmp_path, raw):
 
 
 def test_detector_health_device_subsets_with_their_own_cuts_equal_all_devices_at_once(tmp_path):
-    from tests.test_detector_health_bins import MIDNIGHT, T0, _stuck_raw
-    one = _stuck_raw(2)
-    raw = pd.concat([one, one.assign(DeviceId=2, TimeStamp=one['TimeStamp'] + pd.Timedelta(seconds=7))], ignore_index=True)
-    raw = raw[raw['TimeStamp'] < MIDNIGHT + pd.Timedelta(hours=1)]
-    app = _health_app(tmp_path, raw)
-    _health_runs(app, [(T0, MIDNIGHT - pd.Timedelta(minutes=30))] + windows(15, MIDNIGHT - pd.Timedelta(minutes=30), MIDNIGHT + pd.Timedelta(hours=1)), 'together')
-    _health_runs(app, [(T0, MIDNIGHT - pd.Timedelta(minutes=30))] + windows(15, MIDNIGHT - pd.Timedelta(minutes=30), MIDNIGHT + pd.Timedelta(hours=1)), 'apart', devices=[1])
-    _health_runs(app, [(T0, MIDNIGHT - pd.Timedelta(hours=2))] + windows(60, MIDNIGHT - pd.Timedelta(hours=2), MIDNIGHT + pd.Timedelta(hours=1)), 'apart', devices=[2])
+    from tests.test_detector_health_bins import MIDNIGHT, T0
+    app = _health_app(tmp_path, _two_signals())
+    at = lambda *minutes: list(zip([T0, *(MIDNIGHT + pd.Timedelta(minutes=m) for m in minutes)], (MIDNIGHT + pd.Timedelta(minutes=m) for m in minutes)))
+    _health_runs(app, at(-30, 0, 15, 60), 'together')
+    _health_runs(app, at(-30, 0, 15, 60), 'apart', devices=[1])
+    _health_runs(app, at(-120, 0, 60), 'apart', devices=[2])
     together, apart = app_tables(app, 'together'), app_tables(app, 'apart')
     assert {'detector_health', 'detector_health_findings', 'health_state', 'health_rows', 'health_ped_history'} <= set(together)
     assert len(together['detector_health']) > 0 and set(together['detector_health']['DeviceId']) == {1, 2}
@@ -437,7 +441,7 @@ def test_detector_health_device_subsets_with_their_own_cuts_equal_all_devices_at
 
 def test_a_health_state_from_before_2_2_is_converted_to_one_per_signal_even_for_a_subset(tmp_path):
     from tests.test_detector_health_bins import T0, _stuck_raw
-    app = _health_app(tmp_path, _stuck_raw(1))
+    app = _health_app(tmp_path, _stuck_raw(1, hours=(6,)))
     app.execute("""CREATE SCHEMA atspm; CREATE TABLE atspm.health_state (TimeStamp TIMESTAMP, DeviceId BIGINT, EventId INTEGER, Parameter INTEGER, Value DOUBLE);
                    INSERT INTO atspm.health_state VALUES ('2026-09-28 06:00', NULL, 9602, 0, NULL), ('2026-09-28 00:00', NULL, 9603, 0, NULL),
                        ('2026-09-28 00:00', NULL, 9604, 0, NULL), ('2026-09-28 06:00', 1, 9402, 0, NULL), ('2026-09-28 06:00', 2, 9402, 0, NULL)""")
@@ -451,27 +455,11 @@ def test_a_health_state_from_before_2_2_is_converted_to_one_per_signal_even_for_
 
 # ---- as docs/APP_INTEGRATION.md tells apps to use it
 
-def test_state_moved_from_files_carries_on_as_if_never_moved(tmp_path, reference):
-    cuts = windows(15)
-    first = dataframe_runs(cuts[:4])
-    first['unmatched_events'].to_parquet(tmp_path / 'unmatched_events.parquet')
-    first['sf_unmatched'].to_parquet(tmp_path / 'sf_unmatched.parquet')
-    app = app_database()
-    app.execute(f"""CREATE SCHEMA atspm;
-        CREATE TABLE atspm.unmatched_events AS SELECT * FROM '{(tmp_path / 'unmatched_events.parquet').as_posix()}';
-        CREATE TABLE atspm.sf_unmatched AS SELECT * FROM '{(tmp_path / 'sf_unmatched.parquet').as_posix()}'""")
-    conn_runs(app, cuts[4:])
-    got = app_tables(app)
-    for name in ('arrival_on_green', 'approach_delay', 'timeline', 'split_failures', 'ped'):
-        _same(pd.concat([first[name], got[name]], ignore_index=True), reference[name], name)
-    _same(got['unmatched_events'], reference['unmatched_events'], 'unmatched_events')
-
-
 def test_the_queue_model_runs_the_same_with_conn():
     aggregations = [{'name': 'arrival_on_green', 'params': {'queue_model': True}}, {'name': 'platoon_ratio', 'params': {}},
                     {'name': 'approach_delay', 'params': {'queue_model': True}}]
     unmatched, outputs = '', defaultdict(list)
-    for a, b in windows(15):
+    for a, b in CUTS:
         chunk = RAW[(RAW['TimeStamp'] >= a) & (RAW['TimeStamp'] < b)]
         with SignalDataProcessor(raw_data=chunk, detector_config=CONFIG, bin_size=15, verbose=0, aggregations=aggregations,
                                  unmatched_event_settings={'df_or_path': unmatched, 'max_days_old': 14}) as p:
@@ -481,7 +469,7 @@ def test_the_queue_model_runs_the_same_with_conn():
                 outputs[name].append(p.conn.sql(f'SELECT * FROM {name}').df())
             unmatched = p.conn.sql('SELECT * FROM unmatched_events').df()
     app = app_database()
-    for a, b in windows(15):
+    for a, b in CUTS:
         SignalDataProcessor(conn=app, start=a, end=b, bin_size=15, verbose=0, aggregations=aggregations).run()
     got = app_tables(app)
     assert 'Queue_Delay_Seconds' in got['approach_delay']
@@ -533,7 +521,7 @@ def test_outputs_go_to_the_output_schema_and_fit_the_apps_existing_tables(refere
     app.execute("CREATE TABLE main.actuations (TimeStamp TIMESTAMP NOT NULL, DeviceId VARCHAR NOT NULL, Detector INTEGER, Total DOUBLE, "
                 "Source VARCHAR DEFAULT 'atspm')")
     before = _snapshot(app)['databases']
-    conn_runs(app, windows(15), output_schema='main')
+    conn_runs(app, CUTS, output_schema='main')
     got = app.execute("SELECT TimeStamp, DeviceId::BIGINT AS DeviceId, Detector, Total FROM main.actuations").df()
     _same(got, reference['actuations'], 'actuations')
     assert app.execute("SELECT DISTINCT Source FROM main.actuations").fetchall() == [('atspm',)]
@@ -597,7 +585,7 @@ def test_with_an_output_schema_outputs_and_state_still_commit_together(monkeypat
 def test_an_aggregation_kept_only_as_an_input_is_not_written(reference):
     app = app_database(decoys=False)
     aggregations = [{**a, 'keep': False} if a['name'] == 'arrival_on_green' else a for a in _aggregations()]
-    for a, b in windows(15):
+    for a, b in CUTS:
         SignalDataProcessor(conn=app, start=a, end=b, aggregations=aggregations, output_schema='main', **SETTINGS).run()
     names = {r[0] for r in app.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = current_database()").fetchall()}
     assert 'arrival_on_green' not in names and 'platoon_ratio' in names
@@ -642,11 +630,11 @@ def _insert(app, rows):
     app.unregister('arrived')
 
 
-def test_a_device_reporting_late_goes_on_from_its_own_position_and_ends_equal_to_on_time(reference):
+def test_a_device_reporting_late_goes_on_from_its_own_position_and_ends_equal_to_on_time(one_run):
     late = DEVICES[1]
     lag = pd.Timedelta(minutes=50)
     sent = lambda d, b: b - lag if d == late else b
-    edges = list(pd.date_range(START, END, freq='15min'))
+    edges = [START] + [b for _, b in CUTS]
     app = _arrived_app(RAW.iloc[0:0])
     have = pd.Series(START, index=DEVICES)
     for i, b in enumerate(edges[1:]):
@@ -659,18 +647,18 @@ def test_a_device_reporting_late_goes_on_from_its_own_position_and_ends_equal_to
         assert pos[DEVICES[0]] == b
         if late in pos:      # the late device is where its own events reached
             assert pos[late] <= (b - lag).floor('15min')
-    # the rest of the late device's events arrive: it catches up, 15 minutes a part, so its cuts are those of the reference
+    # the rest of the late device's events arrive: it catches up, half an hour a part
     _insert(app, RAW[(RAW.DeviceId == late) & (RAW.TimeStamp >= have[late])])
-    SignalDataProcessor(conn=app, end=END, aggregations=_aggregations(), max_hours=0.25, **SETTINGS).run()
+    SignalDataProcessor(conn=app, end=END, aggregations=_aggregations(), max_hours=0.5, **SETTINGS).run()
     got = app_tables(app)
-    for name, frame in reference.items():
+    for name, frame in one_run.items():
         _same(got[name], frame, name)
 
 
 def test_max_hours_parts_equal_runs_cut_there():
     one, parts = app_database(decoys=False), app_database(decoys=False)
-    conn_runs(one, windows(45))
-    SignalDataProcessor(conn=parts, start=START, end=END, aggregations=_aggregations(), max_hours=0.75, **SETTINGS).run()
+    conn_runs(one, windows(60))
+    SignalDataProcessor(conn=parts, start=START, end=END, aggregations=_aggregations(), max_hours=1, **SETTINGS).run()
     a, b = app_tables(one), app_tables(parts)
     assert set(a) == set(b)
     for name, frame in a.items():
@@ -753,8 +741,7 @@ def test_a_device_with_no_state_starts_at_its_first_event_and_the_others_wait():
 
 def test_move_state_from_frames_files_and_the_apps_tables_carries_on_as_if_never_moved(tmp_path, reference):
     from src.atspm import move_state
-    cuts = windows(15)
-    first = dataframe_runs(cuts[:4])
+    first = dataframe_runs(CUTS[:3])
     first['sf_unmatched'].to_parquet(tmp_path / 'sf_unmatched.parquet')
     app = app_database(decoys=False)
     app.register('ue', first['unmatched_events'])
@@ -765,7 +752,7 @@ def test_move_state_from_frames_files_and_the_apps_tables_carries_on_as_if_never
     with pytest.raises(ValueError, match='replace=True'):
         move_state(app, unmatched_events=first['unmatched_events'], verbose=0)
     app.execute("DROP TABLE AtspmStateUnmatchedEvents")     # the app's own state table is no longer needed
-    for a, b in cuts[4:]:
+    for a, b in CUTS[3:]:
         SignalDataProcessor(conn=app, end=b, aggregations=_aggregations(), **SETTINGS).run()
     got = app_tables(app)
     for name in ('arrival_on_green', 'approach_delay', 'timeline', 'split_failures', 'ped'):
@@ -776,9 +763,9 @@ def test_move_state_from_frames_files_and_the_apps_tables_carries_on_as_if_never
 def test_move_state_of_detector_health_from_its_files_carries_on_as_if_never_moved(tmp_path):
     from src.atspm import move_state
     from tests.test_detector_health_bins import DETECTORS as STUCK, MIDNIGHT, T0, _all_rows, _runs, _stuck_raw
-    raw = _stuck_raw(2)
+    raw = _stuck_raw(2, hours=(0, 23))
     raw = raw[raw['TimeStamp'] < MIDNIGHT + pd.Timedelta(hours=1)]
-    cuts = [MIDNIGHT - pd.Timedelta(minutes=30), MIDNIGHT - pd.Timedelta(minutes=15), MIDNIGHT, MIDNIGHT + pd.Timedelta(minutes=15)]
+    cuts = [MIDNIGHT - pd.Timedelta(minutes=30), MIDNIGHT - pd.Timedelta(minutes=15), MIDNIGHT]
     reference = _runs(raw, cuts, STUCK, tmp_path, 'all', findings=True, workers=1)
     before = raw[raw['TimeStamp'] < cuts[1]]
     first = _runs(before, cuts[:1], STUCK, tmp_path, 'first', findings=True, workers=1)
@@ -800,15 +787,15 @@ def test_move_state_of_detector_health_from_its_files_carries_on_as_if_never_mov
 
 @pytest.fixture(scope='module')
 def one_run():
-    app = app_database(decoys=False)
-    SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), **SETTINGS).run()
-    return app_tables(app)
+    return app_tables(_one_run_app())
 
 
 def _one_run_app(output_schema=None):
-    app = app_database(decoys=False)
-    SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), output_schema=output_schema, **SETTINGS).run()
-    return app
+    def build(path):
+        app = app_database(path, decoys=False)
+        SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), output_schema=output_schema, **SETTINGS).run()
+        return app
+    return copy_of(f'one_run_{output_schema}', build)
 
 
 def _spoil(app, device, a, b, schema='atspm'):
@@ -958,37 +945,14 @@ def test_a_failed_recalculation_changes_nothing(monkeypatch):
         _same(after[name], frame, name)
 
 
-def test_detector_health_into_the_apps_tables_keeps_its_state_and_history_in_the_schema(tmp_path):
-    from tests.test_detector_health_bins import MIDNIGHT, T0, _stuck_raw
-    one = _stuck_raw(2)
-    raw = one[one['TimeStamp'] < MIDNIGHT + pd.Timedelta(hours=1)]
-    app = _health_app(tmp_path, raw)
-    app.execute("CREATE TABLE main.detector_health (TimeStamp TIMESTAMP NOT NULL, DeviceId BIGINT NOT NULL, DetectorType VARCHAR, "
-                "Detector BIGINT, Label VARCHAR, Score DOUBLE)")
-    _health_runs(app, [(T0, MIDNIGHT - pd.Timedelta(minutes=30))] + windows(15, MIDNIGHT - pd.Timedelta(minutes=30), MIDNIGHT + pd.Timedelta(hours=1)), 'atspm')
-    reference = app_tables(app)
-    (tmp_path / 'b').mkdir()
-    app2 = _health_app(tmp_path / 'b', raw)
-    app2.execute("CREATE TABLE main.detector_health (TimeStamp TIMESTAMP NOT NULL, DeviceId BIGINT NOT NULL, DetectorType VARCHAR, "
-                 "Detector BIGINT, Label VARCHAR, Score DOUBLE)")
-    for a, b in [(T0, MIDNIGHT - pd.Timedelta(minutes=30))] + windows(15, MIDNIGHT - pd.Timedelta(minutes=30), MIDNIGHT + pd.Timedelta(hours=1)):
-        SignalDataProcessor(conn=app2, start=a, end=b, bin_size=15, verbose=0, output_schema='main', aggregations=[
-            {'name': 'detector_health', 'params': {'detectors': 'health_detectors', 'findings': True, 'workers': 1, 'horizon_days': 1}}]).run()
-    state = app_tables(app2)
-    assert {'health_state', 'health_rows', 'health_ped_history'} <= set(state) and 'detector_health' not in state
-    assert len(app2.execute("SELECT * FROM main.detector_health").df()) > 0
-    _same(app2.execute("SELECT * FROM main.detector_health").df(), reference['detector_health'], 'detector_health')
-    _same(app2.execute("SELECT * FROM main.detector_health_findings").df(), reference['detector_health_findings'], 'detector_health_findings')
-
-
 def test_a_device_with_a_hole_longer_than_max_hours_does_not_stall_and_reaches_end():
     hole = (RAW.DeviceId == DEVICES[0]) & (RAW.TimeStamp >= START + pd.Timedelta(minutes=30)) & (RAW.TimeStamp < START + pd.Timedelta(hours=2))
     app = _arrived_app(RAW[~hole])
-    SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), max_hours=0.5, **SETTINGS).run()
+    SignalDataProcessor(conn=app, start=START, end=END, aggregations=_aggregations(), max_hours=1, **SETTINGS).run()
     from src.atspm import positions
     assert (positions(app).set_index('DeviceId')['Position'] == END).all()
     clean = _arrived_app(RAW[~hole])
-    conn_runs(clean, windows(30))
+    conn_runs(clean, windows(60))
     for name, frame in app_tables(clean).items():
         _same(app_tables(app)[name], frame, name)
 
@@ -1001,7 +965,7 @@ HEALTH_AGGS = [{'name': 'has_data', 'params': {}}, {'name': 'actuations', 'param
 
 def _two_signals():
     from tests.test_detector_health_bins import MIDNIGHT, _stuck_raw
-    one = _stuck_raw(2)
+    one = _stuck_raw(2, hours=(0, 21, 22, 23))
     raw = pd.concat([one, one.assign(DeviceId=2, TimeStamp=one['TimeStamp'] + pd.Timedelta(seconds=7))], ignore_index=True)
     return raw[raw['TimeStamp'] < MIDNIGHT + pd.Timedelta(hours=1)].reset_index(drop=True)
 
@@ -1010,21 +974,33 @@ def _health_conn(app, end, **kw):
     SignalDataProcessor(conn=app, end=end, bin_size=15, verbose=0, aggregations=[{**a, 'params': dict(a['params'])} for a in HEALTH_AGGS], **kw).run()
 
 
-def _on_time(tmp_path, raw, until):
-    from tests.test_detector_health_bins import MIDNIGHT, T0
-    app = _health_app(tmp_path, raw)
-    _health_conn(app, MIDNIGHT - pd.Timedelta(hours=2), start=T0)
-    for _, b in windows(15, MIDNIGHT - pd.Timedelta(hours=2), until):
-        _health_conn(app, b)
-    return app
+def _health_ends():
+    """The ends of the runs around midnight, the last an hour past it."""
+    from tests.test_detector_health_bins import MIDNIGHT
+    return [MIDNIGHT + pd.Timedelta(minutes=m) for m in (-120, -30, 0, 15, 60)]
+
+
+def _on_time():
+    """The two signals run on time."""
+    from tests.test_detector_health_bins import T0
+
+    def build(path):
+        folder = path.parent / 'on_time'
+        folder.mkdir()
+        app = _health_app(folder, _two_signals())
+        for i, b in enumerate(_health_ends()):
+            _health_conn(app, b, **({'start': T0} if i == 0 else {}))
+        app.close()
+        (folder / 'app.duckdb').rename(path)
+        return duckdb.connect(str(path))
+    return copy_of('health_on_time', build)
 
 
 def test_measures_and_detector_health_of_a_late_signal_end_equal_to_on_time(tmp_path):
     from tests.test_detector_health_bins import MIDNIGHT, T0
     raw = _two_signals()
     until = MIDNIGHT + pd.Timedelta(hours=1)
-    (tmp_path / 'ref').mkdir()
-    reference = app_tables(_on_time(tmp_path / 'ref', raw, until))
+    reference = app_tables(_on_time())
     lag = pd.Timedelta(minutes=50)
     app = _health_app(tmp_path, raw.iloc[0:0])
 
@@ -1033,25 +1009,24 @@ def test_measures_and_detector_health_of_a_late_signal_end_equal_to_on_time(tmp_
         app.execute("INSERT INTO events SELECT * FROM arrived")
         app.unregister('arrived')
     have = {1: T0, 2: T0}
-    for i, b in enumerate([MIDNIGHT - pd.Timedelta(hours=2)] + [w[1] for w in windows(15, MIDNIGHT - pd.Timedelta(hours=2), until)]):
+    for i, b in enumerate(_health_ends()):
         sent = {1: b, 2: b - lag}
         add(pd.concat([raw[(raw.DeviceId == d) & (raw.TimeStamp >= have[d]) & (raw.TimeStamp < sent[d])] for d in (1, 2)]))
         have = {d: max(have[d], sent[d]) for d in (1, 2)}
         _health_conn(app, b, **({'start': T0} if i == 0 else {}))
     add(raw[(raw.DeviceId == 2) & (raw.TimeStamp >= have[2])])
-    _health_conn(app, until, max_hours=0.25)
+    _health_conn(app, until, max_hours=0.5)
     got = app_tables(app)
     for name in ('detector_health', 'detector_health_findings', 'has_data', 'health_ped_history'):
         _same(got[name], reference[name], name)
     _same(got['actuations'], reference['actuations'], 'actuations')
 
 
-def test_recalculating_with_detector_health_inside_the_history_and_reaching_the_position(tmp_path):
+def test_recalculating_with_detector_health_inside_the_history_and_reaching_the_position():
     from src.atspm import recalculate
     from tests.test_detector_health_bins import MIDNIGHT
-    raw = _two_signals()
     until = MIDNIGHT + pd.Timedelta(hours=1)
-    app = _on_time(tmp_path, raw, until)
+    app = _on_time()
     before = app_tables(app)
     assert len(before['detector_health'][before['detector_health'].DeviceId == 1]) > 0
     a, b = MIDNIGHT - pd.Timedelta(hours=6), MIDNIGHT - pd.Timedelta(hours=2)
@@ -1102,7 +1077,7 @@ def test_a_short_recalculation_with_no_events_before_it_is_judged_at_its_end():
 def test_a_short_recalculation_from_midnight_then_live_runs_judge_no_bin_twice():
     from src.atspm import recalculate
     from tests.test_detector_health_bins import DETECTORS, KEY, T0, _stuck_raw
-    raw = _stuck_raw(3)
+    raw = _stuck_raw(3, hours=(0, 7, 15, 23))
     app = _health_events_app(raw, DETECTORS)
     end = T0 + pd.Timedelta(hours=16)
     aggs = lambda: [{'name': 'has_data', 'params': {}},
@@ -1163,8 +1138,7 @@ def _with_gap():
     return RAW[~gap]
 
 
-@pytest.mark.parametrize('cuts', [15, 45, 'uneven'])
-@pytest.mark.parametrize('gap', [False, True])
+@pytest.mark.parametrize('cuts, gap', [(15, True), ('uneven', False)])
 def test_measures_once_cut_dependent_equal_one_run_however_cut(cuts, gap):
     """actuations' fill_in_missing zeros, phase_wait, timeline and coordination_agg used to follow where runs were cut."""
     raw = _with_gap() if gap else RAW

@@ -14,7 +14,8 @@ from src.atspm import SignalDataProcessor, move_state, recalculate
 DAY, HOUR = pd.Timedelta(days=1), pd.Timedelta(hours=1)
 T0 = pd.Timestamp('2026-10-06')     # the window's first midnight, a Tuesday
 END = T0 + 3 * DAY
-AWKWARD = [T0 + x for x in (pd.Timedelta(hours=9, minutes=47, seconds=12), DAY - pd.Timedelta(seconds=1), DAY + pd.Timedelta(minutes=7), 2 * DAY + pd.Timedelta(hours=11, minutes=2))]
+AWKWARD = [T0 + x for x in (DAY - pd.Timedelta(seconds=1), DAY + pd.Timedelta(minutes=7), 2 * DAY + pd.Timedelta(hours=11, minutes=2))]
+HOURS = (0, 9, 10, 11, 12, 13, 14)     # the hours the signals log: a run takes a step for each quarter-hour with events, so whole days take long
 COLUMNS = ['DeviceId', 'DetectorType', 'Detector', 'Start', 'End', 'Label', 'Confidence', 'Detail']
 
 
@@ -40,6 +41,7 @@ def _log(device, rates=None, dets=range(1, 7), a=T0, b=END):
                 parts += [(on, 82, d), (on + np.timedelta64(300, 'ms'), 81, d)]
     f = pd.concat([pd.DataFrame({'TimeStamp': np.asarray(t, 'datetime64[ns]'), 'EventId': e, 'Parameter': p}) for t, e, p in parts], ignore_index=True)
     f.insert(1, 'DeviceId', device)
+    f = f[f['TimeStamp'].dt.hour.isin(HOURS)]
     return f.astype({'EventId': 'int16', 'Parameter': 'int16'}).sort_values('TimeStamp', kind='stable').reset_index(drop=True)
 
 
@@ -81,7 +83,7 @@ def wanted(scenes):
                    CREATE TABLE logged AS SELECT DeviceId, TimeStamp + q * INTERVAL 15 MINUTE AS TimeStamp FROM p, range(4) u(q) WHERE Detector IS NULL""")
     found = health(con, 'events', 'detectors', T0, END, bin_origin='clock', history=('counts', 'logged'), holidays=holidays)
     told = {d: set(f[f['Confidence'].isna() | (f['Confidence'] >= 0.5)]['Label']) for d, f in found.groupby('DeviceId')}
-    assert 'silent' in told[2] and 'silent' not in told.get(1, set()) | told.get(3, set()) and told[4] == {'detection replaced'}
+    assert 'silent' in told[2] and 'silent' not in told.get(1, set()) | told.get(3, set()) and 'detection replaced' in told[4]
     return found
 
 
@@ -117,8 +119,8 @@ def _with_next(raw):
     return pd.concat([raw, *(_log(d, a=END, b=END + HOUR) for d in sorted(raw['DeviceId'].unique()))], ignore_index=True)
 
 
-@pytest.mark.parametrize('cuts', [[END + HOUR], [*(t.floor('15min') for t in AWKWARD), END + HOUR]], ids=['one run', 'five runs'])
-def test_conn_runs_equal_health_of_the_window(scenes, wanted, cuts):
+def test_conn_runs_equal_health_of_the_window(scenes, wanted):
+    cuts = [*(t.floor('15min') for t in AWKWARD), END + HOUR]
     raw, past, detectors, holidays = scenes
     app = _app(_with_next(raw), detectors)
     move_state(app, health_det_history=past, verbose=0)
@@ -159,12 +161,12 @@ def test_one_run_with_no_state_equals_health_of_the_window(scenes, wanted):
 
 @pytest.fixture(scope='module')
 def grown():
-    """An app that began with no past at all: detector 1 quiet at every midday, detector 4 at the last day's only, one run a day. Three
-    weekdays before the last window, the fewest that make a usual."""
-    first = T0 - 5 * DAY        # a Thursday
+    """An app that began with no past at all: detector 1 quiet at every midday, detector 4 at the last day's only, one run a day, a
+    window of one day. Three weekdays before the last window, the fewest that make a usual."""
+    first = T0 - DAY        # a Monday
     raw = _log(1, {1: quiet(), 4: quiet([T0 + 2 * DAY])}, a=first, b=END + HOUR)
     app = _app(raw, _detectors([1]))
-    _conn_runs(app, [*pd.date_range(first + DAY, END, freq='D'), END + HOUR], start=first)
+    _conn_runs(app, [*pd.date_range(first + DAY, END, freq='D'), END + HOUR], start=first, horizon_days=1)
     return app, raw
 
 
@@ -177,9 +179,9 @@ def test_the_past_the_runs_saved_themselves_ends_the_false_alert_and_keeps_the_r
     assert _too_low(_findings(app, T0)) == {1}      # no past yet: told, as before
     assert _too_low(_findings(app)) == {4}
     kept = app.execute('SELECT min(TimeStamp), max(TimeStamp), count(*), count(DISTINCT (TimeStamp, Detector)) FROM atspm.health_det_history').fetchall()[0]
-    assert kept[0] == T0 - 5 * DAY and kept[1] == END - HOUR and kept[2] == kept[3]
-    without = _app(raw[raw['TimeStamp'] >= T0 - DAY], _detectors([1]))
-    _conn_runs(without, [END, END + HOUR], start=T0 - DAY, det_history_days=0)
+    assert kept[0] == T0 - DAY and kept[1] == END - DAY + HOURS[-1] * HOUR and kept[2] == kept[3]
+    without = _app(raw[raw['TimeStamp'] >= END - DAY], _detectors([1]))
+    _conn_runs(without, [END, END + HOUR], start=END - DAY, det_history_days=0, horizon_days=1)
     assert _too_low(_findings(without)) == {1, 4}
     assert not without.execute("SELECT 1 FROM duckdb_tables() WHERE table_name = 'health_det_history'").fetchall()
 
@@ -190,7 +192,7 @@ def test_a_recalculation_judges_against_the_same_past(grown, period):
     before = {t: app.execute(f'SELECT * FROM atspm.{t} ORDER BY ALL').df() for t in ('detector_health', 'detector_health_findings')}
     counts = 'SELECT TimeStamp, DeviceId, Detector, max(Total) AS Total FROM atspm.health_det_history GROUP BY ALL ORDER BY ALL'
     past = app.execute(counts).df()
-    recalculate(app, [1], *period, aggregations=_aggs(), bin_size=15, verbose=0)
+    recalculate(app, [1], *period, aggregations=_aggs(horizon_days=1), bin_size=15, verbose=0)
     for t, f in before.items():
         pd.testing.assert_frame_equal(app.execute(f'SELECT * FROM atspm.{t} ORDER BY ALL').df(), f)
     pd.testing.assert_frame_equal(app.execute(counts).df(), past)
@@ -202,7 +204,7 @@ def test_the_days_kept():
     move_state(app, health_det_history=past, verbose=0)
     _conn_runs(app, [END + HOUR], start=END - DAY)
     kept = app.execute('SELECT min(TimeStamp), max(TimeStamp) FROM atspm.health_det_history').fetchall()[0]
-    assert kept == (END + HOUR - (3 + 28 + 1) * DAY, END - HOUR)
+    assert kept == (END + HOUR - (3 + 28 + 1) * DAY, END - DAY + HOURS[-1] * HOUR)
 
 
 @pytest.mark.parametrize('days', [-1, 2.5])

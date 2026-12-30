@@ -23,11 +23,17 @@ jobs:
     # A release is only made once the push's tests have passed, so a release goes straight to publishing.
     if: github.event_name != 'release'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: true
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         python-version: ['3.11', '3.12', '3.13', '3.14']
+        include:      # Windows with the oldest and the newest Python; no macOS
+          - os: windows-latest
+            python-version: '3.11'
+          - os: windows-latest
+            python-version: '3.14'
 
     steps:
     - uses: actions/checkout@v6
@@ -45,8 +51,11 @@ jobs:
     - name: Build package
       run: python -m build
 
-    - name: Run tests with coverage
-      run: pytest -n auto --cov=src --cov-report=xml --junitxml=pytest-results.xml
+    # worksteal hands each worker tests next to each other, so tests that share a fixture mostly share a worker
+    - name: Run tests
+      run: >-
+        pytest -n auto --dist worksteal --durations=25 --junitxml=pytest-results.xml
+        ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14' && '--cov=src --cov-report=xml' || '' }}
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5

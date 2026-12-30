@@ -6,8 +6,8 @@ import pandas as pd
 import pytest
 
 from src.atspm import SignalDataProcessor
-from tests.test_conn_mode import (CONFIG, DEVICES, END, HEALTH_AGGS, RAW, SETTINGS, START, _aggregations, _arrived_app, _health_app,
-                                  _on_time, _one_run_app, _same, _two_signals, _with_gap, _with_plans, app_database, app_tables)
+from tests.test_conn_mode import (CONFIG, DEVICES, END, HEALTH_AGGS, RAW, SETTINGS, START, _aggregations, _arrived_app,
+                                  _on_time, _one_run_app, _same, _with_gap, _with_plans, app_database, app_tables)
 
 
 class Cut(Exception):
@@ -123,14 +123,11 @@ def test_a_device_being_recalculated_is_refused_and_a_run_skips_it():
 
 
 @pytest.mark.parametrize('period', ['reaching', 'inside'])
-def test_an_interrupted_recalculation_with_detector_health_is_finished_by_the_next_run(tmp_path, monkeypatch, period):
+def test_an_interrupted_recalculation_with_detector_health_is_finished_by_the_next_run(monkeypatch, period):
     from tests.test_detector_health_bins import MIDNIGHT
     from src.atspm import positions, recalculate
-    raw = _two_signals()
     until = MIDNIGHT + pd.Timedelta(hours=1)
-    (tmp_path / 'ref').mkdir()
-    reference = app_tables(_on_time(tmp_path / 'ref', raw, until))
-    app = _on_time(tmp_path, raw, until)
+    reference, app = app_tables(_on_time()), _on_time()
     a, b = MIDNIGHT - pd.Timedelta(hours=3), (until if period == 'reaching' else MIDNIGHT - pd.Timedelta(hours=1))
     for table in ('actuations', 'has_data', 'detector_health'):      # the rows the recalculation is for (a detector config fixed)
         app.execute(f"DELETE FROM atspm.{table} WHERE TimeStamp >= ? AND TimeStamp < ?", [a, b])
@@ -184,10 +181,11 @@ def test_a_recalculation_just_after_or_inside_a_data_gap_equals_one_run(period, 
 def test_a_plan_change_in_a_bin_mostly_in_a_data_gap_holds_after_it_however_the_runs_are_cut():
     """coordination_agg filled forward only from bins it wrote: one run left out the cycle length set in a bin it did not write (a
     data gap from five minutes in), where runs cut there carried it on."""
-    from tests.test_conn_mode import dataframe_runs, windows
+    from tests.test_conn_mode import dataframe_runs
     silent = (RAW.DeviceId == DEVICES[0]) & (RAW.TimeStamp >= START + pd.Timedelta(minutes=65)) & (RAW.TimeStamp < START + pd.Timedelta(minutes=110))
     raw = RAW[~silent]
-    one, cut = dataframe_runs([(START, END)], raw=raw), dataframe_runs(windows(15), raw=raw)
+    edges = [START + pd.Timedelta(minutes=m) for m in (0, 60, 75, 105, 120, 180)]
+    one, cut = dataframe_runs([(START, END)], raw=raw), dataframe_runs(list(zip(edges, edges[1:])), raw=raw)
     _same(cut['coordination_agg'], one['coordination_agg'], 'coordination_agg')
     row = one['coordination_agg'][(one['coordination_agg'].DeviceId == DEVICES[0]) & (one['coordination_agg'].TimeStamp == START + pd.Timedelta(hours=2))]
     assert row.CycleLength.tolist() == [140]     # set at 16:00, in the bin the gap from 16:05 leaves out
@@ -332,7 +330,7 @@ def test_an_instant_at_an_inner_part_edge_of_a_chain_is_written_once():
         _same(got[name], frame, name)
 
 
-def test_detector_health_judge_pass_in_batches_reach_to_midnight_and_history_dropped(tmp_path):
+def test_detector_health_judge_pass_in_batches_reach_to_midnight_and_history_dropped():
     """A short upload judged at its end in batches (max_hours a fraction of the period); inside the history with health reads on to
     the check at the next midnight, which judges the period's bins; a reaching rebuild drops the device's old health history and
     writes it again, and leaves the other signal's."""
@@ -351,9 +349,8 @@ def test_detector_health_judge_pass_in_batches_reach_to_midnight_and_history_dro
     _same(got['detector_health'], window['detector_health'][window['detector_health'].TimeStamp >= H_START], 'detector_health')
     _same(got['detector_health_findings'], window['detector_health_findings'], 'detector_health_findings')
 
-    raw = _two_signals()
     until = MIDNIGHT + pd.Timedelta(hours=1)
-    on_time = _on_time(tmp_path, raw, until)
+    on_time = _on_time()
     reference = app_tables(on_time)
     a, b = MIDNIGHT - pd.Timedelta(hours=3), MIDNIGHT - pd.Timedelta(hours=1)
     on_time.execute("DELETE FROM atspm.detector_health WHERE TimeStamp >= ? AND TimeStamp < ?", [a, b])

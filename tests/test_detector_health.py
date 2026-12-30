@@ -74,10 +74,30 @@ def _reference(raw, start, end):
   return health(con, 'events', 'detectors', start, end, bin_origin='clock', summary=True)
 
 
-# ---- A1: one run equals atspm-detector on its own
+# ---- A1: one run equals atspm-detector on its own. A run with detector_health takes seconds however little it reads, so these
+# tests share one, and a run with a state takes a step for each quarter-hour with events, so theirs are short.
 
-def test_a1_one_shot_equals_the_package_on_its_own():
-  out = _run(RAW, _params(findings=True))
+@pytest.fixture(scope='module')
+def one_shot():
+  return _run(RAW, _params(findings=True))
+
+
+@pytest.fixture(scope='module')
+def others_only():
+  """The findings without signal 454."""
+  return _run(RAW[RAW['DeviceId'] != 454], _params(findings=True))['detector_health_findings']
+
+
+@pytest.fixture(scope='module')
+def first_bin(tmp_path_factory):
+  """A first run with a state over one bin, and its history folder."""
+  history = str(tmp_path_factory.mktemp('first') / 'rows')
+  return _run(_chunks(15)[0], _params(state='', history=history)), history
+
+
+def test_a1_one_shot_equals_the_package_on_its_own(one_shot):
+  out = one_shot
+  assert set(out) == {'detector_health', 'detector_health_findings'}      # no store or temp table stays behind
   findings, status = _reference(RAW, END - pd.Timedelta(days=3), END)
   assert set(findings['DetectorType']) == {'Vehicle', 'Ped'}
   assert (out['detector_health_findings']['TimeStamp'] == END).all()
@@ -85,18 +105,10 @@ def test_a1_one_shot_equals_the_package_on_its_own():
   _same(out['detector_health'], bins(duckdb.connect(), findings, status, END - pd.Timedelta(days=3), END))
 
 
-# ---- the findings table
-
-def test_an_empty_one_shot_has_the_findings_table_too():
-  out = _run(RAW.head(0), _params(findings=True))
-  assert set(out) == {'detector_health', 'detector_health_findings'}
-  assert all(len(frame) == 0 and frame.columns[0] == 'TimeStamp' for frame in out.values())
-
-
 # ---- A4: what save() writes
 
-@pytest.mark.parametrize('output_format', ['csv', 'parquet'])
-def test_a4_save_writes_only_the_output_tables(tmp_path, output_format):
+def test_a4_save_writes_only_the_output_tables(tmp_path):
+  output_format = 'parquet'     # csv: test_a4_state_through_a_csv_path
   SignalDataProcessor(raw_data=RAW, bin_size=15, verbose=0, output_dir=str(tmp_path), output_format=output_format,
                       output_to_separate_folders=False, aggregations=[_params(findings=True)]).run()
   assert sorted(os.listdir(tmp_path)) == [f'detector_health.{output_format}', f'detector_health_findings.{output_format}']
@@ -126,13 +138,6 @@ def test_a4_state_through_a_csv_path(tmp_path):
   assert marks['DeviceId'].is_unique and len(marks) == RAW['DeviceId'].nunique()
 
 
-def test_a4_no_store_or_temp_table_stays_behind():
-  out = _run(RAW, _params(findings=True))
-  assert set(out) == {'detector_health', 'detector_health_findings'}
-  for table, frame in out.items():
-    assert frame.columns[0] == 'TimeStamp'
-
-
 # ---- A5: every other aggregation is unaffected, with a state too
 
 OTHERS = [
@@ -151,7 +156,7 @@ def _incremental_outputs(folder, health=False):
   folder.mkdir()
   unmatched = str(folder / 'unmatched.parquet')
   state = str(folder.parent / 'health_state.parquet')
-  for i, chunk in enumerate(_chunks(30)):
+  for i, chunk in enumerate(_chunks(60)):
     extra = [_params(state=state if os.path.exists(state) else '', history=str(folder.parent / 'rows'))] if health else []
     aggregations = [dict(a, params=dict(a['params'])) for a in OTHERS] + extra
     aggregations[1]['params'].update(known_detectors_max_days_old=2)
@@ -174,7 +179,7 @@ def test_a5_other_outputs_are_identical_with_and_without_detector_health(tmp_pat
   assert any('timeline' in f for f in without) and any('unmatched' in f for f in without)
   for name, frame in without.items():
     _same(with_health[name], frame)
-  assert os.path.exists(tmp_path / 'with' / '5_detector_health.parquet')
+  assert os.path.exists(tmp_path / 'with' / '2_detector_health.parquet')
 
 
 # ---- A6: the old parameters and the missing extra
@@ -238,10 +243,10 @@ def test_a7_needs_detectors_from_somewhere():
     _run(RAW, {'name': 'detector_health', 'params': {}})
 
 
-def test_detectors_from_a_path(tmp_path):
+def test_detectors_from_a_path(tmp_path, one_shot):
   path = tmp_path / 'detectors.parquet'
   DETECTORS.to_parquet(path)
-  _same(_run(RAW, _params(detectors=str(path)))['detector_health'], _run(RAW, _params())['detector_health'])
+  _same(_run(RAW, _params(detectors=str(path)))['detector_health'], one_shot['detector_health'])
 
 
 def test_detectors_missing_a_column():
@@ -251,10 +256,9 @@ def test_detectors_missing_a_column():
 
 # ---- A8: a failed run
 
-def test_a8_a_failed_run_leaves_nothing_on_the_connection_and_its_retry_equals_a_clean_run(tmp_path, monkeypatch):
-  chunks = _chunks(60)
-  history = str(tmp_path / 'rows')
-  first = _run(chunks[0], _params(state='', history=history))['health_state']
+def test_a8_a_failed_run_leaves_nothing_on_the_connection_and_its_retry_equals_a_clean_run(first_bin, monkeypatch):
+  chunks = _chunks(15)
+  first, history = first_bin[0]['health_state'], first_bin[1]
   with monkeypatch.context() as m:
     def fail(*args, **kwargs):
       raise RuntimeError('out of disk')
@@ -273,7 +277,7 @@ def test_a8_a_failed_run_leaves_nothing_on_the_connection_and_its_retry_equals_a
 
 # ---- one run: each signal judged at its own times; now leaves out a clock running ahead, and the log shows it
 
-def test_a_wrong_clock_is_held_back_with_now_and_logged_and_does_not_move_the_others(capsys):
+def test_a_wrong_clock_is_held_back_with_now_and_logged_and_does_not_move_the_others(capsys, others_only):
   wrong = RAW[RAW['DeviceId'] == 454].assign(TimeStamp=lambda f: f['TimeStamp'] + pd.DateOffset(years=1))
   others = RAW[RAW['DeviceId'] != 454]
   with SignalDataProcessor(raw_data=pd.concat([others, wrong]), bin_size=15, verbose=1,
@@ -283,14 +287,14 @@ def test_a_wrong_clock_is_held_back_with_now_and_logged_and_does_not_move_the_ot
     bad = p.conn.execute("SELECT * FROM detector_health_findings").df()
   assert re.search(f"signal 454: {len(wrong.drop_duplicates())} events stamped at or after {END + pd.Timedelta(hours=1)}", capsys.readouterr().out)
   assert (bad['TimeStamp'] == END).all()
-  _same(bad, _run(others, _params(findings=True))['detector_health_findings'])
+  _same(bad, others_only)
 
 
-def test_without_now_a_wrong_clock_moves_only_its_own_signal():
+def test_without_now_a_wrong_clock_moves_only_its_own_signal(others_only):
   wrong = RAW[RAW['DeviceId'] == 454].assign(TimeStamp=lambda f: f['TimeStamp'] + pd.DateOffset(years=1))
   others = RAW[RAW['DeviceId'] != 454]
   got = _run(pd.concat([others, wrong]), _params(findings=True))['detector_health_findings']
-  _same(got[got['DeviceId'] != 454], _run(others, _params(findings=True))['detector_health_findings'])
+  _same(got[got['DeviceId'] != 454], others_only)
   assert (got.loc[got['DeviceId'] == 454, 'TimeStamp'] == END + pd.DateOffset(years=1)).all()
 
 
@@ -320,9 +324,8 @@ def test_an_empty_one_shot_has_the_tables_without_rows():
   assert len(out['detector_health']) == 0 and len(out['detector_health_findings']) == 0
 
 
-def test_an_empty_run_keeps_the_state_and_writes_all_columns(tmp_path):
-  history = str(tmp_path / 'rows')
-  first = _run(_chunks(15)[0], _params(state='', history=history))
+def test_an_empty_run_keeps_the_state_and_writes_all_columns(first_bin):
+  first, history = first_bin
   out = _run(EMPTY, _params(state=first['health_state'], history=history))
   assert set(out) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history', 'health_det_history'}
   assert len(out['detector_health']) == 0 and len(out['health_rows']) == 0 and len(out['health_ped_history']) == 0
@@ -330,12 +333,12 @@ def test_an_empty_run_keeps_the_state_and_writes_all_columns(tmp_path):
   _same(out['health_state'], first['health_state'])
 
 
-def test_a_missing_state_path_raises_and_empty_text_is_a_first_run(tmp_path):
+def test_a_missing_state_path_raises_and_empty_text_is_a_first_run(tmp_path, first_bin):
   gone = str(tmp_path / 'gone.parquet')
   for raw in (_chunks(15)[0], EMPTY):
     with pytest.raises(FileNotFoundError, match="Pass state '' only for a first run"):
       _run(raw, _params(state=gone, history=str(tmp_path / 'rows')))
-  assert set(_run(_chunks(15)[0], _params(state='', history=str(tmp_path / 'rows')))) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history', 'health_det_history'}
+  assert set(first_bin[0]) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history', 'health_det_history'}
 
 
 def test_a_state_needs_15_minute_bins(tmp_path):

@@ -35,8 +35,9 @@ def _config_detectors():
 REAL_DETECTORS = _config_detectors()
 
 
-def _stuck_raw(days=3):
-  """A signal cycling every 200 s, detector 9 pulsed each cycle, ped input 2 ON from ON to OFF with phase 2 walking every cycle."""
+def _stuck_raw(days=3, hours=None):
+  """A signal cycling every 200 s, detector 9 pulsed each cycle, ped input 2 ON from ON to OFF with phase 2 walking every cycle.
+  hours: events only in these hours of the day. A run with a state takes a step for each quarter-hour with events, so a whole day takes long."""
   rows = []
   for t in pd.date_range(T0, T0 + pd.Timedelta(days=days), freq='200s', inclusive='left'):
     rows += [(t, 1, 2), (t + pd.Timedelta(seconds=60), 81, 3)]
@@ -45,6 +46,8 @@ def _stuck_raw(days=3):
     rows += [(t + pd.Timedelta(seconds=30), 82, 9), (t + pd.Timedelta(seconds=32), 81, 9)]
   rows += [(ON, 90, 2), (ON + pd.Timedelta(seconds=0.1), 45, 2), (OFF, 89, 2)]
   frame = pd.DataFrame(rows, columns=['TimeStamp', 'EventId', 'Parameter']).assign(DeviceId=1)
+  if hours is not None:
+    frame = frame[frame['TimeStamp'].dt.hour.isin(hours) | frame['EventId'].isin([45, 89, 90])]
   return frame[['TimeStamp', 'DeviceId', 'EventId', 'Parameter']].astype({'EventId': 'int16', 'Parameter': 'int16'})
 
 
@@ -85,21 +88,19 @@ def _all_rows(tables):
 
 # ---- the table
 
-def test_the_table_has_the_six_columns_in_bins_and_nothing_else_is_written():
-  out = _run(RAW, _params())
+@pytest.fixture(scope='module')
+def one_shot():
+  return _run(RAW, _params())
+
+
+def test_the_table_has_the_six_columns_in_bins_and_nothing_else_is_written(one_shot):
+  out = one_shot
   assert set(out) == {'detector_health'}
   b = out['detector_health']
   assert list(b.columns) == COLUMNS and len(b) > 0
   assert (b['TimeStamp'].dt.minute % 15 == 0).all() and b['TimeStamp'].between(START - pd.Timedelta(days=3), END, inclusive='left').all()
   assert not b.duplicated(KEY).any()
   assert b.groupby(['TimeStamp', 'DeviceId', 'DetectorType', 'Detector'])['Score'].sum().max() <= 1 + 1e-5
-
-
-def test_the_findings_table_only_when_asked():
-  out = _run(RAW, _params(findings=True))
-  assert set(out) == {'detector_health', 'detector_health_findings'}
-  assert list(out['detector_health_findings'].columns) == ['TimeStamp', 'DeviceId', 'DetectorType', 'Detector', 'Start', 'End', 'Label', 'Confidence', 'Detail']
-  assert (out['detector_health_findings']['TimeStamp'] == END).all()
 
 
 @pytest.mark.parametrize('old', ['summary', 'outputs'])
@@ -110,7 +111,7 @@ def test_the_old_table_choices_are_gone(old):
 
 def test_an_empty_score_stays_empty_in_the_table():
   """A signal with almost nothing to judge: not enough data is a row with no Score, not a zero or a NaN."""
-  few = _stuck_raw(1)
+  few = _stuck_raw(1, hours=(0,))
   few = few[(few['EventId'] != 82) | (few['TimeStamp'] < T0 + pd.Timedelta(hours=1))]
   few = few[few['TimeStamp'] < T0 + pd.Timedelta(hours=1)]
   with SignalDataProcessor(raw_data=few, bin_size=15, verbose=0, aggregations=[_params(DETECTORS)]) as p:
@@ -120,23 +121,10 @@ def test_an_empty_score_stays_empty_in_the_table():
   assert all(s is None or not nan for _, s, nan in rows)
 
 
-def test_an_empty_run_has_the_table_without_rows():
-  out = _run(RAW.head(0), _params(findings=True))
-  assert set(out) == {'detector_health', 'detector_health_findings'} and all(len(f) == 0 for f in out.values())
-  assert list(out['detector_health'].columns) == COLUMNS
-
-
-@pytest.mark.parametrize('output_format', ['csv', 'parquet'])
-def test_save_writes_the_tables(tmp_path, output_format):
-  SignalDataProcessor(raw_data=RAW, bin_size=15, verbose=0, output_dir=str(tmp_path), output_format=output_format,
-                      output_to_separate_folders=False, aggregations=[_params(findings=True)]).run()
-  assert sorted(os.listdir(tmp_path)) == [f'detector_health.{output_format}', f'detector_health_findings.{output_format}']
-
-
-def test_bin_size_is_the_processors():
+def test_bin_size_is_the_processors(one_shot):
   b = _run(RAW, _params(), bin_size=60)['detector_health']
   assert (b['TimeStamp'].dt.minute == 0).all()
-  fine = _run(RAW, _params())['detector_health']
+  fine = one_shot['detector_health']
   hours = lambda f, n: f['Score'].sum() * n / 60
   assert hours(b, 60) == pytest.approx(hours(fine, 15), rel=0.01)
 
@@ -148,9 +136,8 @@ MIDNIGHT = T0 + pd.Timedelta(days=1)
 
 @pytest.fixture(scope='module')
 def two_days():
-  raw = _stuck_raw(3)
+  raw = _stuck_raw(2, hours=(0, 23))
   return raw[raw['TimeStamp'] < MIDNIGHT + pd.Timedelta(minutes=45)]
-
 
 
 def test_each_run_its_own_bin_and_late_finds_only_inside_the_previous_day(two_days, tmp_path):
@@ -202,16 +189,21 @@ def _stuck_rows(frame, kind, detector):
 
 def test_a_button_stuck_past_the_window_keeps_its_bins_until_the_off(tmp_path):
   cuts = [T0 + pd.Timedelta(days=k, minutes=k * 7) for k in range(1, 3)]  # daily runs
-  bins = _all_rows(_runs(_stuck_raw(), cuts, DETECTORS, tmp_path, 'r', horizon_days=1))
+  hours = (0, 10, 23)
+  raw = _stuck_raw(hours=hours)
+  bins = _all_rows(_runs(raw[raw['TimeStamp'] < T0 + pd.Timedelta(days=2, hours=11)], cuts, DETECTORS, tmp_path, 'r', horizon_days=1))
   assert not bins.duplicated(KEY).any()
   rows = _stuck_rows(bins, 'Ped', 2)
   assert rows['TimeStamp'].iloc[0] == ON and rows['TimeStamp'].iloc[-1] == OFF.floor('15min')
-  assert rows['TimeStamp'].diff().dropna().eq(pd.Timedelta(minutes=15)).all()
-  assert rows['Score'].sum() / 4 == pytest.approx((OFF - ON) / pd.Timedelta(hours=1), rel=0.01)
+  # every quarter-hour the signal logged in between, whole but for the last
+  logged = pd.date_range(ON, OFF, freq='15min')
+  logged = logged[logged.hour.isin(hours)]
+  told = rows.set_index('TimeStamp')['Score'].reindex(logged)
+  assert len(logged) == 13 and told.iloc[:-1].eq(1).all() and told.iloc[-1] == pytest.approx((OFF - logged[-1]) / pd.Timedelta(minutes=15), abs=0.01)
 
 
 def test_the_open_on_is_in_the_state_not_in_the_unmatched_events_file(tmp_path):
-  raw = _stuck_raw(3)
+  raw = _stuck_raw(3, hours=(0, 7, 23))
   rows, state, unmatched = tmp_path / 'rows', tmp_path / 'state.parquet', str(tmp_path / 'unmatched.parquet')
   rows.mkdir()
   edges = [T0, T0 + pd.Timedelta(days=1), T0 + pd.Timedelta(days=2), T0 + pd.Timedelta(days=2, hours=6)]  # the last run ends before the OFF

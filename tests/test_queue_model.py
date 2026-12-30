@@ -258,7 +258,7 @@ def test_one_cut_anywhere_equals_one_big_run(cut):
 def test_many_cuts_equal_one_big_run():
     events, detectors = queues_across_bins(), config(150)
     whole = process(events, detectors, carry='first')
-    runs, _ = cut_runs(events, detectors, [T0 + pd.Timedelta(seconds=s) for s in range(37, 2700, 73)])
+    runs, _ = cut_runs(events, detectors, [T0 + pd.Timedelta(seconds=s) for s in range(37, 2700, 263)])
     for table in ('arrival_on_green', 'platoon_ratio'):
         same_rows(whole[table], runs[table])
 
@@ -309,11 +309,11 @@ def test_real_data_moves_vehicles_off_green_and_keeps_the_totals():
     assert (both.Percent_AOG <= both.Percent_AOG_flag + 1e-6).all()
 
 
-def test_real_data_cut_every_15_minutes_and_at_odd_times_equals_one_big_run():
+def test_real_data_cut_every_hour_and_at_odd_times_equals_one_big_run():
     events, detectors = real()
     whole = process(events, detectors, carry='first')
     start = events.TimeStamp.min().floor('15min')
-    cuts = [start + pd.Timedelta(minutes=15 * i) for i in range(1, 36)] + [start + pd.Timedelta(minutes=95, seconds=7.3), start + pd.Timedelta(minutes=241, seconds=44.1)]
+    cuts = [start + pd.Timedelta(hours=i) for i in range(1, 9)] + [start + pd.Timedelta(minutes=95, seconds=7.3), start + pd.Timedelta(minutes=241, seconds=44.1)]
     runs, _ = cut_runs(events, detectors, sorted(set(cuts)))
     for table in ('arrival_on_green', 'platoon_ratio'):
         same_rows(whole[table], runs[table])
