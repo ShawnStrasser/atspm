@@ -13,16 +13,17 @@ def _save_rows(conn, history, verbose):
     conn.query(f"COPY (SELECT * FROM health_rows) TO '{path}'")
 
 
-def _save_ped(conn, history, verbose):
-    """One new file per run in the ped history folder. Rows are read as the largest count per key, so a retried run's file does no harm."""
-    if not conn.execute("SELECT count(*) FROM health_ped_history").fetchall()[0][0]:
+def _save_history(conn, table, history, verbose):
+    """One new file per run in the ped or detector history folder. Rows are read as the largest count per key, so a retried run's file
+    does no harm."""
+    if not conn.execute(f"SELECT count(*) FROM {table}").fetchall()[0][0]:
         return
     name = str(conn.execute("SELECT max(Run) FROM health_rows").fetchall()[0][0])
     folder, pattern = (history, '*.parquet') if os.path.isdir(history) or '*' not in history else os.path.split(history)
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, pattern.replace('*', name)).replace('\\', '/')
-    v_print(f"Saving ped history to {path}", verbose, 2)
-    conn.query(f"COPY (SELECT * FROM health_ped_history) TO '{path}'")
+    v_print(f"Saving {table} to {path}", verbose, 2)
+    conn.query(f"COPY (SELECT * FROM {table}) TO '{path}'")
 
 
 def _save_state(conn, path, verbose):
@@ -66,7 +67,7 @@ def save_data(**kwargs):
     v_print(f"Saving the following tables: {table_names}", kwargs['verbose'], 2)
 
     # Detector health's tables in the order that lets a failed save be retried: its output, its rows, its state last
-    health_order = {'detector_health': 1, 'health_rows': 2, 'health_ped_history': 2, 'health_state': 3}
+    health_order = {'detector_health': 1, 'health_rows': 2, 'health_ped_history': 2, 'health_det_history': 2, 'health_state': 3}
     table_names = sorted(table_names, key=lambda t: health_order.get(t[0], 0))
     health_params = next((a['params'] for a in kwargs.get('aggregations') or [] if a['name'] == 'detector_health'), {})
 
@@ -97,9 +98,10 @@ def save_data(**kwargs):
         if table_name == 'health_rows' and isinstance(health_params.get('history'), str):
             _save_rows(conn, health_params['history'], kwargs['verbose'])
             continue
-        if table_name == 'health_ped_history':     # only to a path given: it is history, added to run by run
-            if isinstance(health_params.get('ped_history'), str):
-                _save_ped(conn, health_params['ped_history'], kwargs['verbose'])
+        if table_name in ('health_ped_history', 'health_det_history'):     # only to a path given: history, added to run by run
+            given = health_params.get(table_name.removeprefix('health_'))
+            if isinstance(given, str):
+                _save_history(conn, table_name, given, kwargs['verbose'])
             continue
         if table_name == 'health_state' and isinstance(health_params.get('state'), str) and health_params['state']:
             _save_state(conn, health_params['state'], kwargs['verbose'])

@@ -35,12 +35,14 @@ FLOAT_TYPES = {'FLOAT', 'DOUBLE', 'REAL', 'FLOAT4', 'FLOAT8'}
 # The tables of the work database that are inputs or steps, not outputs
 INTERNAL_TABLES = {'raw_data', 'detector_config', 'unmatched_previous', 'sf_unmatched_previous', 'sf_final'}
 # State: the rows of this run's devices are replaced. health_rows is history: added to, and kept while the state lists its run for its
-# signal. health_ped_history: added to, and kept for the ped sudden stop's look-back.
+# signal. health_ped_history and health_det_history: added to, and kept for their look-back (the button's and the detector's own past).
 STATE_TABLES = ('unmatched_events', 'sf_unmatched', 'health_state', 'device_positions')
 POSITIONS_TABLE = 'device_positions'    # each device's position: the end of its last read
 PROGRESS_TABLE = 'recalc_progress'      # recalculate(): each device's recalculation not finished yet (see recalculate.py)
 HISTORY_TABLE = 'health_rows'
 PED_HISTORY_TABLE = 'health_ped_history'
+DET_HISTORY_TABLE = 'health_det_history'
+HISTORY_TABLES = (HISTORY_TABLE, PED_HISTORY_TABLE, DET_HISTORY_TABLE)
 HEALTH_RUN_ID = 9605        # atspm-detector's code for a run a signal's health state lists
 HEALTH_BINS_THROUGH = 9602  # atspm-detector's code for the end of a signal's last bin
 HEALTH_MARKERS = (9602, 9603, 9604, 9605)     # atspm-detector's per-signal markers (a state before 2.2 held them once, DeviceId NULL)
@@ -86,7 +88,7 @@ def check_settings(settings):
     for agg in settings.get('aggregations') or []:
         if agg['name'] != 'detector_health':
             continue
-        given = sorted({'state', 'history', 'ped_history', 'complete_through'} & set(agg.get('params') or {}))
+        given = sorted({'state', 'history', 'ped_history', 'det_history', 'complete_through'} & set(agg.get('params') or {}))
         if given:
             raise ValueError(f"With conn, detector_health's state and history are kept in the schema's tables and each signal goes on "
                              f"from its own: leave out {given}")
@@ -131,11 +133,11 @@ def positions(conn, schema='atspm', bin_size=15):
         mode.cursor.close()
 
 
-MOVED_TABLES = ('unmatched_events', 'sf_unmatched', 'health_state', 'health_rows', 'health_ped_history')
+MOVED_TABLES = ('unmatched_events', 'sf_unmatched', 'health_state', 'health_rows', 'health_ped_history', 'health_det_history')
 
 
 def move_state(conn, schema='atspm', *, unmatched_events=None, sf_unmatched=None, health_state=None, health_rows=None,
-               health_ped_history=None, replace=False, verbose=1):
+               health_ped_history=None, health_det_history=None, replace=False, verbose=1):
     """Moves state an app kept itself into the schema conn mode keeps it in, once, before the first conn run; conn runs then go on
     as if it had always been there. Each argument is the state that table takes: a DataFrame, a path, glob or folder of Parquet or
     CSV files (detector_health's saved health_rows, one file per run), or the name of a table or view of the app's database (an
@@ -144,7 +146,8 @@ def move_state(conn, schema='atspm', *, unmatched_events=None, sf_unmatched=None
     Returns the rows moved per table."""
     if not isinstance(schema, str) or not SCHEMA_NAME.fullmatch(schema) or schema.lower() in RESERVED_SCHEMAS:
         raise ValueError(f"schema must be a plain name of a schema of its own, not {schema!r}")
-    given = {name: src for name, src in zip(MOVED_TABLES, (unmatched_events, sf_unmatched, health_state, health_rows, health_ped_history))
+    given = {name: src for name, src in zip(MOVED_TABLES, (unmatched_events, sf_unmatched, health_state, health_rows, health_ped_history,
+                                                       health_det_history))
              if src is not None}
     mode = ConnMode.__new__(ConnMode)
     mode.cursor, mode.schema = conn.cursor(), schema
@@ -204,7 +207,7 @@ def forget(conn, devices, schema='atspm', verbose=1):
     mode.app_db = mode.cursor.execute("SELECT current_database()").fetchall()[0][0]
     cursor, removed = mode.cursor, {}
     try:
-        tables = [t for t in STATE_TABLES + (HISTORY_TABLE, PED_HISTORY_TABLE) if mode._exists(t)]
+        tables = [t for t in STATE_TABLES + HISTORY_TABLES if mode._exists(t)]
         if not devices or not tables:
             return removed
         cursor.execute("BEGIN TRANSACTION")
@@ -529,6 +532,15 @@ class ConnMode:
         devices = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})" if self.devices_table else ''
         return self.cursor.sql(f"SELECT * FROM {self.target(table)}{devices}")
 
+    def det_past(self):
+        """health_det_history of the devices to run, for a recalculation too, which else starts with no state: the counts of the days
+        before it are what its checks judge the detectors against. A chain (recalculate()) reads the live schema's and its own."""
+        schemas = [s for s in dict.fromkeys(((self.recalc or {}).get('past'), self.schema)) if s and self._exists(DET_HISTORY_TABLE, s)]
+        if not schemas:
+            return None
+        devices = f" WHERE DeviceId IN (SELECT DeviceId FROM {self.devices_table})" if self.devices_table else ''
+        return self.cursor.sql(' UNION ALL BY NAME '.join(f"SELECT * FROM {self._quoted(s, DET_HISTORY_TABLE)}{devices}" for s in schemas))
+
     def fresh_state(self, detector_days=None, coordination_days=None, ped_days=None, open_before=False, marker=False):
         """recalculate(): the state a read with no state starts from, as the runs that wrote the rows had it, each device's from before
         its own read (its atspm_lo, see make_plan): each detector's last actuation (956) in the detector_days before, for actuations'
@@ -760,12 +772,13 @@ class ConnMode:
         self.cursor.execute(f"""DELETE FROM {self.target(HISTORY_TABLE)}
             WHERE (DeviceId, Run) NOT IN (SELECT DeviceId, Value::BIGINT FROM {self.target('health_state')} WHERE EventId = {HEALTH_RUN_ID})""")
 
-    def keep_recent_ped_history(self, days):
-        """health_ped_history of the last `days` before each signal's last bin (the look-back and the window); the rest is deleted."""
-        self.cursor.execute(f"""DELETE FROM {self.target(PED_HISTORY_TABLE)} USING (
+    def keep_recent_history(self, table, days):
+        """The rows of health_ped_history or health_det_history of the last `days` before each signal's last bin (the look-back and
+        the window); the rest is deleted."""
+        self.cursor.execute(f"""DELETE FROM {self.target(table)} USING (
             SELECT DeviceId, max(TimeStamp) - INTERVAL ({int(days)}) DAY AS cut FROM {self.target('health_state')}
             WHERE EventId = {HEALTH_BINS_THROUGH} GROUP BY 1) c
-            WHERE {PED_HISTORY_TABLE}.DeviceId = c.DeviceId AND {PED_HISTORY_TABLE}.TimeStamp < c.cut""")
+            WHERE {table}.DeviceId = c.DeviceId AND {table}.TimeStamp < c.cut""")
 
     # ---- leaving
 

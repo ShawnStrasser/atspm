@@ -1,6 +1,6 @@
 """
-A long phase wait is a skip only when the phase was called, its call on for no more than 12 hours, and its ring passed it by: another
-phase of the ring green, then green again, or held green for 3 cycles.
+A long phase wait is a skip only when the phase was called, its call on for no more than 12 hours, and the signal passed it by: a phase
+across the barrier or of its own ring green, then green again, or its ring held green for 3 cycles.
 
 A signal whose detectors all failed ran every phase to its max, so each round took 145-200 s on a
 90 s cycle, and each phase counted about 450 skips in 14 days while it was served every round.
@@ -211,3 +211,35 @@ def test_a_wait_while_free_since_an_earlier_run_is_not_a_long_wait():
 def test_a_skipped_wait_is_not_also_a_long_wait():
     events = held_call(10)
     assert skips(events)[4] == 1 and skips(events, column="TotalLongWaits")[4] == 0
+
+
+def cut_at(events, second):
+    """The skips of events in one run, and in two cut `second` after the scene begins (runs are cut on a bin: the scene moves)."""
+    moved = [(t + pd.Timedelta(seconds=900 - second), e, p) for t, e, p in events] + [(at(1), 81, 5)]
+    one, two = skips(moved), skips(moved, cuts=(900,))
+    assert {k: n for k, n in one.items() if n} == {k: n for k, n in two.items() if n}
+    return one
+
+
+@pytest.mark.parametrize("cut", [15, 100, 170])
+@pytest.mark.parametrize("waiting, across, beside", [(8, 2, 4), (4, 6, 8), (1, 8, 6), (6, 3, 1), (12, 10, 16)])
+def test_a_phase_the_signal_went_round_without_is_skipped(waiting, across, beside, cut):
+    """One across the barrier runs twice: a skip, though none of its own ring did. One beside it, on its own side: none."""
+    called = [(at(10), 43, waiting), (at(195), 44, waiting)]
+    for passing, expected in ((across, 1), (beside, 0)):
+        events = called + green(passing, 20, 40) + green(passing, 110, 40) + green(waiting, 190, 20)
+        assert cut_at(events, cut).get(waiting, 0) == expected
+
+
+@pytest.mark.parametrize("cut", [15, 100, 170])
+@pytest.mark.parametrize("change, expected", [(30, 0), (-100, 0), (-200, 1), (None, 1)])
+def test_a_turn_moved_by_a_plan_change_is_not_a_skip(change, expected, cut):
+    """Phase 1 waits while its own ring's phase 2 runs twice: a skip, unless the plan changed in the wait or just before it."""
+    events = [(at(10), 43, 1), (at(195), 44, 1)] + green(1, -30, 25) + green(2, 20, 40) + green(2, 110, 40) + green(1, 190, 20)
+    events += [] if change is None else [(at(change), 131, 2)]
+    assert cut_at(events, cut).get(1, 0) == expected
+
+
+def test_the_plan_change_makes_no_difference_across_the_barrier():
+    events = CALL + [(at(30), 131, 2)] + green(2, 20, 40) + green(2, 110, 40) + green(4, 190, 20)
+    assert skips(events)[4] == 1

@@ -116,3 +116,36 @@ def test_free_running_uses_assumed_cycle(runner):
     free = mine[(mine.index >= _ts("07:00")) & (mine.index < _ts("10:30"))]
     assert (free["CycleLength"] == 0).all() and (free["ActualCycleLength"] == 0).all(), free
     assert mine.loc[_ts("11:00"), "ActualCycleLength"] == 100
+
+
+def _with_coordinated_phases():
+    """Phases 2 and 6 begin coordination each cycle up to 07:00, phase 4 alone from 10:30."""
+    rows = [(t, 1, 152, p) for t in pd.date_range(_ts("06:01:00"), _ts("06:59:00"), freq="88s") for p in (6, 2)]
+    rows += [(t, 1, 152, 4) for t in pd.date_range(_ts("10:31:40"), _ts("11:59:00"), freq="100s")]
+    more = pd.DataFrame(rows, columns=["TimeStamp", "DeviceId", "EventId", "Parameter"])
+    raw = _raw()
+    return pd.concat([raw, more.astype(raw.dtypes.to_dict())]).sort_values("TimeStamp").reset_index(drop=True)
+
+
+def test_coordinated_phases_of_each_bin():
+    _, coordination = _single(_with_coordinated_phases())
+    mine = coordination[coordination["DeviceId"] == 1].set_index("TimeStamp").CoordPhases
+    assert mine[_ts("06:15")] == "2,6" and mine[_ts("11:00")] == "4"
+    assert mine[(mine.index >= _ts("07:00")) & (mine.index < _ts("10:30"))].isna().all()  # free: none logged
+
+
+def _coordination_in_runs(raw, cuts):
+    parts, unmatched, start = [], EMPTY_UNMATCHED, _ts("06:00")
+    for end in [_ts(c) for c in cuts] + [_ts("12:00")]:
+        _, coordination, unmatched = _process(raw[(raw.TimeStamp >= start) & (raw.TimeStamp < end)], unmatched)
+        parts.append(coordination)
+        start = end
+    return pd.concat(parts).sort_values(["TimeStamp", "DeviceId"]).reset_index(drop=True)
+
+
+@pytest.mark.parametrize("cuts", [["09:00"], ["06:15", "06:45", "10:45"], ["07:00", "10:30"]])
+def test_coordinated_phases_are_the_same_wherever_runs_are_cut(cuts):
+    raw = _with_coordinated_phases()
+    one = _coordination_in_runs(raw, [])
+    assert set(one.CoordPhases.dropna()) == {"2,6", "4"}
+    pd.testing.assert_frame_equal(_coordination_in_runs(raw, cuts), one, check_dtype=False)

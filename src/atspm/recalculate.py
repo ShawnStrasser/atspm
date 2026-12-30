@@ -16,7 +16,8 @@ of those devices there, with the state in the same transaction:
 - detector_health: live health writes nothing before a signal's first whole day (since its first event). A device the period reaches
   that has had no such check (an upload under a day with no events before it) is judged as one window with no state at its end,
   as a run without conn judges it: its bins in the period and the findings of the window. Its health state is then removed, so its
-  health starts again at the next run and no later check judges the period again. Each window is read whole (not in parts of
+  health starts again at the next run and no later check judges the period again. A check here judges the detectors against the
+  weeks before it as a run does (health_det_history), as far back as the schema still has them. Each window is read whole (not in parts of
   max_hours): with max_hours, in batches of as many devices as would read max_hours each.
 Intervals that started before start keep their rows. Each part reads at most max_hours, up to the next edge of a grid of max_hours
 (the first reads its lead-in and on past start to the first edge, the last its lead-out), and is committed on its own. A device's lead-in is lead_in_hours, or longer: back to its fifth-last bin with events before
@@ -162,7 +163,7 @@ def _recalculate(common, devices, start, end, health, lead_in, step, lead_in_hou
             while left:     # the first part, from start less the lead-in, with no state
                 done, _ = part(SignalDataProcessor(**chain, devices=left, end=first, _recalc={
                     'lo': start - lead_in, 'caps': {d: min(first, held[str(d)]) for d in left}, 'start': start, 'end': end, 'state': True,
-                    'clear': (start, first), 'record': dict(record, mode='inside')}))
+                    'clear': (start, first), 'past': schema, 'record': dict(record, mode='inside')}))
                 if not done:
                     break
                 left = _without(left, done)
@@ -173,7 +174,7 @@ def _recalculate(common, devices, start, end, health, lead_in, step, lead_in_hou
                     more = True
                     while more:
                         done, more = part(SignalDataProcessor(**chain, devices=inside, end=b, _recalc={
-                            'start': start, 'end': end, 'state': True, 'fresh': False, 'clear': (a, b),
+                            'start': start, 'end': end, 'state': True, 'fresh': False, 'clear': (a, b), 'past': schema,
                             'caps': {d: min(b, held[str(d)]) for d in inside}}))
                         if not done:
                             break

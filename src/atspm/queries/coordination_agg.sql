@@ -1,12 +1,13 @@
 -- Coordination Aggregation
 -- Aggregates coordination-related events from the timeline into time buckets
--- This provides per-time-bucket coordination state (Pattern, CycleLength, ActualCycleLength, ActualOffset)
+-- This provides per-time-bucket coordination state (Pattern, CycleLength, ActualCycleLength, ActualOffset, CoordPhases)
 -- 
 -- Events:
 -- 131: Pattern Change (Parameter = pattern number)
 -- 132: Cycle Length Change (Parameter = cycle length in seconds)
 -- 316: Actual Cycle Length (Parameter = actual cycle length in seconds)
 -- 318: Actual Cycle Offset (Parameter = actual offset in seconds)
+-- 152: Coordinated phase begin (Parameter = phase), once a cycle for each coordinated phase
 --
 -- Note: 316 and 318 events may not be present in all systems. A CycleLength or ActualCycleLength not known yet (no event
 -- before the bin, here or carried) is NULL, not 0; Pattern and ActualOffset read 0.
@@ -14,7 +15,8 @@
 -- 
 -- Incremental Processing:
 -- For incremental runs, the previous coordination state is stored as synthetic events in unmatched_events:
--- 931: Pattern, 932: CycleLength, 933: ActualCycleLength, 934: ActualOffset
+-- 931: Pattern, 932: CycleLength, 933: ActualCycleLength, 934: ActualOffset; 934 with a Parameter of 10000 or more is
+-- 10000 + a coordinated phase of the device's last bin, stamped with its event, for a bin the next run finishes
 -- These are read from unmatched_previous and injected at a sentinel timestamp to enable fill-forward.
 
 -- Get pattern changes from timeline - get the last pattern value for each time bucket
@@ -72,6 +74,22 @@ actual_offset_agg AS (
     GROUP BY 1, 2
 ),
 
+-- The coordinated phases logged in each bin, as text ('2,6'). Not filled forward: a bin with none logged has NULL.
+coord_phases_agg AS (
+    SELECT TimeStamp, DeviceId, STRING_AGG(Phase::VARCHAR, ',' ORDER BY Phase) AS CoordPhases
+    FROM (
+        SELECT DISTINCT TIME_BUCKET(INTERVAL '{{bin_size}} minutes', TimeStamp) AS TimeStamp, DeviceId, Phase
+        FROM (
+            SELECT TimeStamp, DeviceId, Parameter AS Phase FROM {{from_table}} WHERE EventId = 152
+{% if coord_state_found %}
+            UNION ALL
+            SELECT TimeStamp, DeviceId, Parameter - 10000 FROM unmatched_previous WHERE EventId = 934 AND Parameter >= 10000
+{% endif %}
+        )
+    )
+    GROUP BY 1, 2
+),
+
 -- The bins: those has_data finishes in this run with a Score of 0.5 or more, each signal's own. A bin is written once, by the
 -- run that finishes it, with the values its events and the carried state give, so the rows are the same wherever runs are cut.
 -- A bin finished in this run whose events came in an earlier run takes the carried state, which those events last set.
@@ -104,7 +122,7 @@ previous_state_injected AS (
         MAX(CASE WHEN EventId = 931 THEN Parameter END)::INT16 AS Pattern,
         MAX(CASE WHEN EventId = 932 THEN Parameter END)::INT16 AS CycleLength,
         MAX(CASE WHEN EventId = 933 THEN Parameter END)::INT16 AS ActualCycleLength,
-        MAX(CASE WHEN EventId = 934 THEN Parameter END)::INT16 AS ActualOffset
+        MAX(CASE WHEN EventId = 934 AND Parameter < 10000 THEN Parameter END)::INT16 AS ActualOffset
     FROM unmatched_previous
     WHERE EventId IN (931, 932, 933, 934)
     GROUP BY DeviceId
@@ -158,6 +176,8 @@ SELECT
     f.Pattern,
     f.CycleLength,
     f.ActualCycleLength,
-    f.ActualOffset
+    f.ActualOffset,
+    cp.CoordPhases
 FROM filled f
 INNER JOIN time_buckets tb ON f.TimeStamp = tb.TimeStamp AND f.DeviceId = tb.DeviceId
+LEFT JOIN coord_phases_agg cp ON f.TimeStamp = cp.TimeStamp AND f.DeviceId = cp.DeviceId

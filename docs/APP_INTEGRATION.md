@@ -123,6 +123,7 @@ The state goes to one schema in your database, `atspm` by default, and the resul
 | `health_state` | `detector_health`'s state |
 | `health_rows` | `detector_health`'s rows for its whole-day check. Rows the state no longer needs are deleted each run |
 | `health_ped_history` | `detector_health`'s ped press counts for the sudden stop against the button's own weeks, kept `horizon_days + ped_history_days + 1` days |
+| `health_det_history` | `detector_health`'s hourly counts of each detector, for its rules that judge a detector against its own past, kept `horizon_days + det_history_days + 1` days |
 | `device_positions` | Each device's position: the end of its last read |
 | `recalc_progress` | Recalculations cut short, until a run or `recalculate()` finishes them; dropped when empty |
 
@@ -148,7 +149,7 @@ GROUP BY ALL;
 ## detector_health
 
 - **Detectors table:** name your table of [atspm-detector](https://github.com/ShawnStrasser/atspm-detector) answers in `detectors`, for example `'detectors': 'main.detector_answers'`. Leave it out to fall back to `detector_config`.
-- **State and history:** they are kept in the schema (`health_state`, `health_rows`, `health_ped_history`), so leave the `state`, `history`, `ped_history` and `complete_through` parameters out. Your app needs no state tables or history files of its own.
+- **State and history:** they are kept in the schema (`health_state`, `health_rows`, `health_ped_history`, `health_det_history`), so leave the `state`, `history`, `ped_history`, `det_history` and `complete_through` parameters out. Your app needs no state tables or history files of its own.
 - **Each signal on its own:** its bins and whole-day checks move on with its own events, as the measures do, so `devices` works, and a signal that reports late gets the rows it would have had on time.
 - **The whole-day check** runs by itself at the first run a signal's events pass midnight. `workers` sets how many processes it uses.
 

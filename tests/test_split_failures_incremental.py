@@ -126,7 +126,7 @@ def test_cycles_is_the_cycles_finished_in_the_bin():
     # A cycle belongs to the bin of its red barrier, 39 s after its green: greens at 100 s to 800 s, then 900 s to 1700 s
     out = one_run(CYCLES + REACHED + ON_AND_OFF, by_cycle=False)
     assert out.Cycles.tolist() == [8, 9]
-    assert list(out.columns)[-1] == 'Cycles' and out.Cycles.dtype == 'int16'
+    assert list(out.columns)[-3:] == ['Cycles', 'Gap_Outs', 'Gap_Out_Failures'] and out.Cycles.dtype == 'int16'
 
 
 def test_a_cycle_left_out_is_not_counted():

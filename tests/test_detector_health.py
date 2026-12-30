@@ -324,7 +324,7 @@ def test_an_empty_run_keeps_the_state_and_writes_all_columns(tmp_path):
   history = str(tmp_path / 'rows')
   first = _run(_chunks(15)[0], _params(state='', history=history))
   out = _run(EMPTY, _params(state=first['health_state'], history=history))
-  assert set(out) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history'}
+  assert set(out) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history', 'health_det_history'}
   assert len(out['detector_health']) == 0 and len(out['health_rows']) == 0 and len(out['health_ped_history']) == 0
   assert list(out['health_rows'].columns) == list(first['health_rows'].columns) and len(first['health_rows'].columns) == 50
   _same(out['health_state'], first['health_state'])
@@ -335,7 +335,7 @@ def test_a_missing_state_path_raises_and_empty_text_is_a_first_run(tmp_path):
   for raw in (_chunks(15)[0], EMPTY):
     with pytest.raises(FileNotFoundError, match="Pass state '' only for a first run"):
       _run(raw, _params(state=gone, history=str(tmp_path / 'rows')))
-  assert set(_run(_chunks(15)[0], _params(state='', history=str(tmp_path / 'rows')))) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history'}
+  assert set(_run(_chunks(15)[0], _params(state='', history=str(tmp_path / 'rows')))) == {'detector_health', 'health_state', 'health_rows', 'health_ped_history', 'health_det_history'}
 
 
 def test_a_state_needs_15_minute_bins(tmp_path):

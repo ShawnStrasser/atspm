@@ -7,11 +7,14 @@
 --    a. the phase was called: its call was on during the wait (a 43 not yet followed by a 44, or a 43 or 44 logged in
 --       the wait), and that call came on within skip_call_hours before the wait ended. A call on for longer is a phase on
 --       recall, a stuck detector or a lost call end, and cannot be told from a skip; and
---    b. its ring passed it by: another phase of the same ring (1-4, 5-8, ...) was green during the wait, then started green
---       again, or held green for 3 cycles (5 minutes at least) during the wait. A ring whose round is longer than the cycle on file (every phase running to its max, one phase held long,
---       free overnight) serves every phase once a round: each wait is long, and no phase is skipped. Phases of the other
---       ring run beside it and say nothing about it. A flashing yellow arrow during the wait changes nothing: the phase's
---       own green was still not served.
+--    b. the signal passed it by during the wait: a phase on the other side of the barrier (1, 2, 5, 6 against 3, 4, 7, 8,
+--       and so on by eights) was green, then started green again, so the signal went round without it; or a phase of its
+--       own ring (1-4, 5-8, ...) did, with no pattern change in the wait or the 150 s before it (a change of plan can move
+--       a turn to the other side of the main street phase); or a phase of its own ring was held green for 3 cycles
+--       (5 minutes at least). A signal whose round is longer than the cycle on file (every phase running to its max, one
+--       phase held long, free overnight) serves every phase once a round: each wait is long, and no phase is skipped.
+--       Phases of the other ring on the same side of the barrier run beside it and say nothing about it. A flashing
+--       yellow arrow during the wait changes nothing: the phase's own green was still not served.
 -- 3. Relaxes that threshold for waits that saw a TSP adjustment, which delays
 --    service without skipping it
 -- 4. Handles free mode (cycle length = 0) using assumed cycle length; for MAXTIME a programmed cycle of 0 (132)
@@ -259,17 +262,33 @@ long_waits AS MATERIALIZED (
     -- judged by its last 2 hours at most, so a wait open for days keeps no more than that between runs (data_aggregator.py)
     SELECT *, GREATEST(StartTime, EndTime - INTERVAL 2 HOUR) AS JudgeFrom FROM phase_waits_classified WHERE IsLong = 1
 ),
--- Long waits during which another phase of the same ring was green, then started green again, or was held green for
--- 3 cycles (5 minutes at least). A green with no logged end is not taken as held.
+-- The times of the pattern changes, of earlier runs too (synthetic EventId 969, Parameter 700)
+plan_changes AS (
+    SELECT DeviceId, TimeStamp FROM {{from_table}} WHERE EventId = 131
+{% if incremental_run|default(false) and unmatched|default(false) %}
+    UNION ALL
+    SELECT DeviceId, TimeStamp FROM unmatched_previous WHERE EventId = 969 AND Parameter // 100 = 7
+{% endif %}
+),
+-- Long waits during which a phase across the barrier, or one of the same ring away from a pattern change, was green, then
+-- started green again, or a phase of the same ring was held green for 3 cycles (5 minutes at least). A green with no
+-- logged end is not taken as held.
 passed_by AS (
     SELECT DISTINCT DeviceId, Phase, StartTime
     FROM (
         SELECT w.DeviceId, w.Phase, w.StartTime
-        FROM long_waits w
-        JOIN greens g ON g.DeviceId = w.DeviceId AND g.Phase <> w.Phase AND (g.Phase - 1) // 4 = (w.Phase - 1) // 4
-            AND g.GreenStart < w.EndTime AND COALESCE(g.GreenEnd, w.EndTime) > w.JudgeFrom
-        GROUP BY w.DeviceId, w.Phase, w.StartTime, g.Phase
-        HAVING COUNT(*) >= 2
+        FROM (
+            SELECT w.DeviceId, w.Phase, w.StartTime, w.JudgeFrom, w.EndTime, g.Phase AS Other
+            FROM long_waits w
+            JOIN greens g ON g.DeviceId = w.DeviceId AND g.Phase <> w.Phase AND (g.Phase - 1) // 8 = (w.Phase - 1) // 8
+                AND g.GreenStart < w.EndTime AND COALESCE(g.GreenEnd, w.EndTime) > w.JudgeFrom
+            GROUP BY ALL
+            HAVING COUNT(*) >= 2
+        ) w
+        WHERE (w.Other - 1) % 4 // 2 <> (w.Phase - 1) % 4 // 2
+           OR ((w.Other - 1) // 4 = (w.Phase - 1) // 4
+               AND NOT EXISTS (SELECT 1 FROM plan_changes c WHERE c.DeviceId = w.DeviceId
+                               AND c.TimeStamp > w.JudgeFrom - INTERVAL 150 SECOND AND c.TimeStamp <= w.EndTime))
         UNION ALL
         SELECT w.DeviceId, w.Phase, w.StartTime
         FROM long_waits w

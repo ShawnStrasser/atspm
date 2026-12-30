@@ -23,7 +23,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "atspm-detector>=2.2.0",
+    "atspm-detector>=2.4.0",
     "duckdb>=2.0.0",
     "jinja2",
     "pyarrow",

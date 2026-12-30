@@ -5,7 +5,7 @@ import time
 from .data_loader import load_data
 from .data_aggregator import aggregate_data, render_query, set_finish_at
 from .data_saver import save_data
-from .conn_mode import (ConnMode, HISTORY_TABLE, INTERNAL_TABLES, PED_HISTORY_TABLE, STATE_TABLES as CONN_STATE_TABLES, check_settings as check_conn_settings,
+from .conn_mode import (ConnMode, DET_HISTORY_TABLE, HISTORY_TABLE, HISTORY_TABLES, INTERNAL_TABLES, PED_HISTORY_TABLE, STATE_TABLES as CONN_STATE_TABLES, check_settings as check_conn_settings,
                         check_no_conn_settings)
 from .detector_health import detector_health_params, run_detector_health
 from .utils import COMPLETE_BINS, STATE_EVENT_IDS, WRITE_BINS_AT_ONCE
@@ -1001,7 +1001,7 @@ class SignalDataProcessor:
                         params['skip_call_hours'] = 12
                     # A called wait over this many cycles that was not skipped is a long wait (TotalLongWaits); free waits are not judged
                     if 'long_wait_multiplier' not in params:
-                        params['long_wait_multiplier'] = 2.0
+                        params['long_wait_multiplier'] = 1.5
 
                 #######################
                 ### Timeline ###
@@ -1237,7 +1237,7 @@ class SignalDataProcessor:
             for agg in getattr(self, 'aggregations', []):
                 if agg['name'] == 'detector_health' and recalc is not None and recalc.get('judge'):
                     # recalculate(): a period live health has not judged, judged as one window with no state, at its end
-                    agg['params'].update(state=None, history=None, ped_history=None, complete_through=None)
+                    agg['params'].update(state=None, history=None, ped_history=None, det_history=None, complete_through=None)
                     detectors = agg['params'].get('detectors')
                     named = mode._named(detectors) if isinstance(detectors, str) else None
                     if named is not None:
@@ -1246,9 +1246,11 @@ class SignalDataProcessor:
                     agg['params']['state'] = '' if mode.fresh else (lambda: mode.relation('health_state'))
                     agg['params']['history'] = lambda: mode.relation(HISTORY_TABLE)
                     agg['params']['ped_history'] = lambda: mode.relation(PED_HISTORY_TABLE)
+                    agg['params']['det_history'] = mode.det_past
                     # each signal's events are read up to the last bin its own events reach: its bins and midnights up to there close
                     agg['params']['complete_through'] = mode.health_through
-                    self._health_keep_days = agg['params']['horizon_days'] + agg['params']['ped_history_days'] + 1
+                    self._health_keep_days = {table: agg['params']['horizon_days'] + agg['params'][days] + 1 for table, days in
+                                              ((PED_HISTORY_TABLE, 'ped_history_days'), (DET_HISTORY_TABLE, 'det_history_days'))}
                     detectors = agg['params'].get('detectors')
                     named = mode._named(detectors) if isinstance(detectors, str) else None
                     if named is not None:
@@ -1272,11 +1274,11 @@ class SignalDataProcessor:
         if self._plan is not None:      # each device's position: the end of its read, whatever its last event
             self.conn.execute("CREATE OR REPLACE TABLE device_positions AS SELECT atspm_dev AS DeviceId, atspm_hi AS Position FROM temp.atspm_plan")
         tables = [t for t in mode.work_tables() if t not in self._not_kept()]
-        state = [t for t in tables if t in CONN_STATE_TABLES or t in (HISTORY_TABLE, PED_HISTORY_TABLE)]
+        state = [t for t in tables if t in CONN_STATE_TABLES or t in HISTORY_TABLES]
         outputs = [t for t in tables if t not in INTERNAL_TABLES and t not in state]
         recalc = mode.recalc
         if recalc is not None and not recalc['state']:     # a period inside the history: the state stays as it is
-            state, tables = [], [t for t in tables if t not in CONN_STATE_TABLES and t not in (HISTORY_TABLE, PED_HISTORY_TABLE)]
+            state, tables = [], [t for t in tables if t not in CONN_STATE_TABLES and t not in HISTORY_TABLES]
         mode.create_missing(state, outputs)
         record = None if recalc is None else recalc.get('record')
         if record is not None:
@@ -1292,9 +1294,10 @@ class SignalDataProcessor:
                     names.add('detector_health_findings')
                 mode.recalc_clear_window(sorted(set(outputs) | names))
             if recalc is not None and recalc.get('drop_history'):
+                # health_det_history stays: it holds the weeks before the read, and a day in it twice counts once
                 mode.drop_device_history([HISTORY_TABLE, PED_HISTORY_TABLE])
             if recalc is not None and recalc.get('judge'):     # judged with no state: the next runs start its health again
-                mode.drop_device_history(['health_state', HISTORY_TABLE, PED_HISTORY_TABLE])
+                mode.drop_device_history(['health_state', *HISTORY_TABLES])
             for table in outputs:
                 mode.append(table)
             self._write_state(tables)
@@ -1315,10 +1318,11 @@ class SignalDataProcessor:
             mode.append(HISTORY_TABLE, state=True)
             if 'health_state' in tables:
                 mode.keep_listed_history()
-        if PED_HISTORY_TABLE in tables:
-            mode.append(PED_HISTORY_TABLE, state=True)
-            if 'health_state' in tables:
-                mode.keep_recent_ped_history(self._health_keep_days)
+        for table in (PED_HISTORY_TABLE, DET_HISTORY_TABLE):
+            if table in tables:
+                mode.append(table, state=True)
+                if 'health_state' in tables:
+                    mode.keep_recent_history(table, self._health_keep_days[table])
 
     def save(self):
         """Saves the processed data: to files, or with conn to the app's tables in one transaction."""

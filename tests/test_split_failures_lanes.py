@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from src.atspm import SignalDataProcessor
-from tests.test_split_failures_incremental import CONFIG, CYCLES, REACHED, T0, at, events
+from tests.test_split_failures_incremental import CONFIG, CYCLES, REACHED, T0, at, events, same
 
 # The cycle with its green at 300 s: yellow at 330 s, red clearance at 334 s, red barrier at 339 s. Each lane has an event
 # before that green, so its state is known all through the cycle.
@@ -88,3 +88,23 @@ def test_gap_out_on_seconds_is_checked():
     for value in (0, -1, 'eight', True):
         with pytest.raises(ValueError, match='gap_out_on_seconds'):
             run(CYCLES + REACHED, gap_out_on_seconds=value)
+
+
+GAP_OUTS = [(299, 82, 5), (345, 81, 5), (330, 4, 2),  # a gap-out that fails
+            (499, 82, 5), (531, 81, 5), (530, 4, 2),  # a gap-out that does not
+            (699, 82, 5), (745, 81, 5), (730, 5, 2)]  # a max-out that fails
+
+
+def test_gap_outs_and_the_failures_among_them_are_counted():
+    out = run(CYCLES + REACHED + GAP_OUTS, by_cycle=False)[0]
+    assert out[['Split_Failure', 'Gap_Outs', 'Gap_Out_Failures']].sum().tolist() == [2, 2, 1]
+    cycles = run(CYCLES + REACHED + GAP_OUTS)[0]
+    assert at(cycles, 339).Gap_Out.iloc[0] == 1 and at(cycles, 739).Gap_Out.iloc[0] == 0
+    # The gap-out test turned off: not measured, never 0
+    assert run(CYCLES + REACHED + GAP_OUTS, by_cycle=False, gap_out_on_seconds=None)[0].Gap_Outs.isna().all()
+
+
+@pytest.mark.parametrize('cuts', [[320, 1801], [331, 531, 1801], [336, 900, 1801]])
+def test_gap_out_counts_are_the_same_wherever_runs_are_cut(cuts):
+    one = same(CYCLES + REACHED + GAP_OUTS, cuts, by_cycle=False)
+    assert one[['Gap_Outs', 'Gap_Out_Failures']].sum().tolist() == [2, 1]

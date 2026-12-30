@@ -461,9 +461,15 @@ phase_cycles AS (
 judged AS (
     -- A phase's cycle failed when any of its lanes failed. Its times and occupancies are those of all its lanes together.
     SELECT p.TimeStamp, p.DeviceId, p.Phase, p.Green_Time, p.Green_Occupancy, p.Red_Occupancy,
-        f.Cycle_Number IS NOT NULL AS Failed
+        f.Cycle_Number IS NOT NULL AS Failed,
+        {% if gap_out_on_seconds is not none %}COALESCE(e.Termination = 4, FALSE){% else %}NULL::BOOL{% endif %} AS Gap_Out
     FROM phase_cycles p
     LEFT JOIN lane_failures f USING (DeviceId, Phase, Cycle_Number)
+    {%- if gap_out_on_seconds is not none %}
+    -- the same end of green for each of the phase's lanes
+    LEFT JOIN (SELECT DeviceId, Phase, Cycle_Number, MAX(Termination) AS Termination FROM lane_ends GROUP BY ALL) e
+        USING (DeviceId, Phase, Cycle_Number)
+    {%- endif %}
 )
 
 {% if not by_cycle %}
@@ -476,7 +482,10 @@ SELECT
     AVG(Red_Occupancy)::float as Red_Occupancy,
     SUM(Failed::INT)::int16 AS Split_Failure,
     --How many cycles finished in this bin, so the averages and the share of failures roll up exactly from this table
-    COUNT(*)::int16 AS Cycles
+    COUNT(*)::int16 AS Cycles,
+    --The greens that ended by a gap-out, and those of them that failed (none where the log has no event 4)
+    SUM(Gap_Out::INT)::int16 AS Gap_Outs,
+    SUM((Failed AND Gap_Out)::INT)::int16 AS Gap_Out_Failures
 FROM judged
 GROUP BY ALL
 ;
@@ -488,7 +497,8 @@ SELECT
     Green_Time,
     Green_Occupancy,
     Red_Occupancy,
-    Failed::int16 AS Split_Failure
+    Failed::int16 AS Split_Failure,
+    Gap_Out::int16 AS Gap_Out
 FROM judged
 ;
 {% endif %}
